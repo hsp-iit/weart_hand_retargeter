@@ -269,11 +269,16 @@ class XHandDirectDriver:
         return joints[:12], forces, raw_forces
 
 class WeartXHandDirectRetargetingNode(Node):
-    def __init__(self):
-        super().__init__("weart_xhand_direct_retargeter")
+    def __init__(
+        self,
+        *,
+        default_enable_hardware: bool = True,
+        node_name: str = "weart_xhand_direct_retargeter",
+    ):
+        super().__init__(node_name)
 
         self.declare_parameter("control_rate_hz", 30.0)
-        self.declare_parameter("enable_hardware", True)
+        self.declare_parameter("enable_hardware", default_enable_hardware)
         self.declare_parameter("hand_id", 0)
         self.declare_parameter("protocol", "EtherCAT")
         self.declare_parameter("ethercat_ifname", "")
