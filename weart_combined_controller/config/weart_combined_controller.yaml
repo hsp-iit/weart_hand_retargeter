@@ -1,8 +1,9 @@
 # Configuration for the weart_combined_controller node.
 #
 # This node is the sole owner of the WEART middleware connection. It always
-# publishes raw thumb/index/middle closure/adduction tracking data on
-# /weart/{thumb,index,middle}/raw, and always forwards estimated per-finger
+# publishes typed thumb/index/middle tracking on
+# /weart/{thumb,index,middle}/state, plus legacy String data on /raw, and
+# forwards estimated per-finger
 # contact force back into the WEART haptic thimbles (force feedback). Two
 # things are independently configurable:
 #
@@ -14,17 +15,16 @@
 #       [0, 1].
 #     - "xhand": a single std_msgs/Float64MultiArray topic
 #       (xhand_tactile_topic below), published by
-#       teleoperation/weart_xhand_direct_retargeter.py, already normalized to
+#       teleoperation/xhand/weart_xhand_direct_retargeter.py, already normalized to
 #       [0, 1] and ordered [thumb, index, middle]
 #       (see: ros2 topic echo /xhand/tactile_normalized). This is the same
 #       logic previously in teleoperation/xhand_tactile_to_weart_haptics.py,
 #       folded in here so only one process connects to WEART.
 #
 # hand_control: "leap_hand" | "xhand"
-#   Which downstream node consumes the /weart/{thumb,index,middle}/raw data
-#   this node publishes: weart_leap_retargeter_adaptive_lat.py ("leap_hand")
-#   or weart_xhand_direct_retargeter.py ("xhand"). Both read the exact same
-#   raw topics, so this does not change what gets published; it documents
+#   Which downstream node consumes WEART tracking: LEAP scripts currently
+#   read the legacy /raw String topics, while XHand reads typed /state topics.
+#   This does not change what gets published; it documents
 #   the intended pairing and is validated/logged at startup.
 #
 # <finger>.force_topic (tactile_sensor: gelsight only):
@@ -75,6 +75,6 @@ weart_combined_controller:
 # Example XHAND setup: set
 #   hand_control: "xhand"
 #   tactile_sensor: "xhand"
-# to drive the XHAND (via teleoperation/weart_xhand_direct_retargeter.py,
-# reading /weart/{thumb,index,middle}/raw published by this node) and feed
+# to drive the XHAND (via teleoperation/xhand/weart_xhand_direct_retargeter.py,
+# reading /weart/{thumb,index,middle}/state published by this node) and feed
 # its own tactile sensors (/xhand/tactile_normalized) back into WEART.

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 
 import logging
+import math
 import time
 
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
+from weart_interfaces.msg import WeartFingerState
 
 from weartsdk import *
 
@@ -19,16 +21,19 @@ FINGERS = {
     "thumb": {
         "point": WeArtCommon.ActuationPoint.Thumb,
         "topic": "/weart/thumb/raw",
+        "state_topic": "/weart/thumb/state",
         "has_abduction": True,
     },
     "index": {
         "point": WeArtCommon.ActuationPoint.Index,
         "topic": "/weart/index/raw",
+        "state_topic": "/weart/index/state",
         "has_abduction": False,
     },
     "middle": {
         "point": WeArtCommon.ActuationPoint.Middle,
         "topic": "/weart/middle/raw",
+        "state_topic": "/weart/middle/state",
         "has_abduction": False,
     },
 }
@@ -38,13 +43,17 @@ class WeartMultiFingerPublisher(Node):
     def __init__(self):
         super().__init__("weart_multi_finger_publisher")
         self.finger_publishers = {}
+        self.state_publishers = {}
 
         for finger_name, cfg in FINGERS.items():
             self.finger_publishers[finger_name] = self.create_publisher(
                 String, cfg["topic"], 20
             )
+            self.state_publishers[finger_name] = self.create_publisher(
+                WeartFingerState, cfg["state_topic"], 20
+            )
             self.get_logger().info(
-                f"{finger_name:>6} -> {cfg['topic']}"
+                f"{finger_name:>6} -> {cfg['topic']}, {cfg['state_topic']}"
             )
 
 
@@ -196,7 +205,7 @@ def main(args=None):
 
         print("\nPubblicazione ROS 2 attiva:")
         for finger_name, cfg in FINGERS.items():
-            print(f"  {finger_name:>6}: {cfg['topic']}")
+            print(f"  {finger_name:>6}: {cfg['topic']}, {cfg['state_topic']}")
 
         print(
             "\nOgni dito viene pubblicato solo quando cambia "
@@ -253,6 +262,26 @@ def main(args=None):
                 msg = String()
                 msg.data = line
                 node.finger_publishers[finger_name].publish(msg)
+
+                state = WeartFingerState()
+                state.header.stamp = node.get_clock().now().to_msg()
+                state.source_timestamp = int(sample.timestamp)
+                state.closure = closure
+                state.adduction = adduction
+                state.adduction_valid = cfg["has_abduction"]
+                state.acceleration_g.x = float(acc.x)
+                state.acceleration_g.y = float(acc.y)
+                state.acceleration_g.z = float(acc.z)
+                state.angular_velocity_deg_s.x = float(gyro.x)
+                state.angular_velocity_deg_s.y = float(gyro.y)
+                state.angular_velocity_deg_s.z = float(gyro.z)
+                try:
+                    distance_mm = float(tof.distance)
+                except (TypeError, ValueError):
+                    distance_mm = float("nan")
+                state.tof_valid = math.isfinite(distance_mm) and distance_mm > 0.0
+                state.tof_distance_mm = distance_mm if state.tof_valid else 0.0
+                node.state_publishers[finger_name].publish(state)
 
                 samples_since_diag[finger_name] += 1
                 latest_closure[finger_name] = closure

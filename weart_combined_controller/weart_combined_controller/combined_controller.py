@@ -17,16 +17,15 @@ are independently configurable through the YAML config file:
           one process ever connects to the WEART middleware.
 
   hand_control: "leap_hand" | "xhand"
-      Which downstream hand-control node consumes the /weart/{thumb,index,
-      middle}/raw closure/adduction data this node always publishes (either
-      weart_leap_retargeter_adaptive_lat.py or
-      weart_xhand_direct_retargeter.py). Both retargeters read the exact same
-      raw topics, so this does not change what gets published here; it is
+      Which downstream hand-control node consumes the WEART tracking data
+      this node always publishes. XHand reads typed /state topics; LEAP
+      scripts still read the legacy /raw String topics. The selection is
       recorded and logged for clarity/validation, and to make the intended
       pairing with tactile_sensor explicit in one place.
 """
 
 import logging
+import math
 import threading
 import time
 
@@ -34,6 +33,7 @@ import rclpy
 from geometry_msgs.msg import Vector3
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray, String
+from weart_interfaces.msg import WeartFingerState
 from weartsdk import (
     DeviceStatusListener,
     MiddlewareStatusListener,
@@ -63,16 +63,19 @@ FINGERS = {
     "thumb": {
         "point": WeArtCommon.ActuationPoint.Thumb,
         "topic": "/weart/thumb/raw",
+        "state_topic": "/weart/thumb/state",
         "has_abduction": True,
     },
     "index": {
         "point": WeArtCommon.ActuationPoint.Index,
         "topic": "/weart/index/raw",
+        "state_topic": "/weart/index/state",
         "has_abduction": False,
     },
     "middle": {
         "point": WeArtCommon.ActuationPoint.Middle,
         "topic": "/weart/middle/raw",
+        "state_topic": "/weart/middle/state",
         "has_abduction": False,
     },
 }
@@ -125,6 +128,10 @@ class CombinedController(Node):
 
         self.finger_publishers = {
             name: self.create_publisher(String, config["topic"], 20)
+            for name, config in FINGERS.items()
+        }
+        self.state_publishers = {
+            name: self.create_publisher(WeartFingerState, config["state_topic"], 20)
             for name, config in FINGERS.items()
         }
 
@@ -298,7 +305,7 @@ class CombinedController(Node):
 
         print("\nPubblicazione ROS 2 attiva:")
         for finger_name, config in FINGERS.items():
-            print(f"  {finger_name:>6}: {config['topic']}")
+            print(f"  {finger_name:>6}: {config['topic']}, {config['state_topic']}")
 
         print(
             "\nOgni dito viene pubblicato solo quando cambia "
@@ -312,7 +319,7 @@ class CombinedController(Node):
             tactile_source_desc = self.xhand_tactile_topic
 
         self.get_logger().info(
-            "Ready: publishing /weart/{thumb,index,middle}/raw; "
+            "Ready: publishing /weart/{thumb,index,middle}/{raw,state}; "
             f"hand_control={self.hand_control}; tactile_sensor={self.tactile_sensor}; "
             f"haptic input: {tactile_source_desc}"
         )
@@ -385,6 +392,26 @@ class CombinedController(Node):
                 message = String()
                 message.data = line
                 self.finger_publishers[finger_name].publish(message)
+
+                state = WeartFingerState()
+                state.header.stamp = self.get_clock().now().to_msg()
+                state.source_timestamp = int(sample.timestamp)
+                state.closure = closure
+                state.adduction = adduction
+                state.adduction_valid = config["has_abduction"]
+                state.acceleration_g.x = float(acc.x)
+                state.acceleration_g.y = float(acc.y)
+                state.acceleration_g.z = float(acc.z)
+                state.angular_velocity_deg_s.x = float(gyro.x)
+                state.angular_velocity_deg_s.y = float(gyro.y)
+                state.angular_velocity_deg_s.z = float(gyro.z)
+                try:
+                    distance_mm = float(tof.distance)
+                except (TypeError, ValueError):
+                    distance_mm = float("nan")
+                state.tof_valid = math.isfinite(distance_mm) and distance_mm > 0.0
+                state.tof_distance_mm = distance_mm if state.tof_valid else 0.0
+                self.state_publishers[finger_name].publish(state)
 
                 samples_since_diag[finger_name] += 1
                 latest_closure[finger_name] = closure

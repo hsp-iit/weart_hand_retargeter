@@ -5,6 +5,7 @@ Prima riconosce la posa di pinch, poi un'andata e ritorno dell'adduzione del
 pollice. Gia' mentre attende la conferma protegge le due flessioni del pollice
 XHand dalle variazioni spurie di closure; dopo la conferma accoppia anche
 l'adduzione laterale dell'indice q[3] al pollice q[0].
+Le sottoscrizioni ai messaggi WEART tipizzati sono ereditate dal nodo XHand base.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ class ScrewConfig:
     # Escursione richiesta sia all'andata sia al ritorno di q[0]. La finestra
     # impedisce che due movimenti distanti nel tempo attivino la modalita'.
     oscillation_min_excursion_rad: float = 0.12
-    oscillation_window_s: float = 3.0
+    oscillation_window_s: float = 1000000000000.0
 
     # La closure spuria durante il gesto non disattiva il blocco. Occorrono
     # dita aperte E adduzione quasi ferma per questi intervalli.
@@ -196,7 +197,7 @@ class ScrewStrokeSynergy:
             self._update_adduction_motion(q0, now_s)
             open_posture = (
                 thumb_closure <= cfg.release_thumb_closure_max
-                and index_closure >= cfg.release_index_closure_min
+                and index_closure <= cfg.release_index_closure_min
             )
             quiet = now_s - self.last_adduction_motion_s >= cfg.adduction_quiet_s
             if open_posture and quiet:

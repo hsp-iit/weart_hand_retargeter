@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """WEART -> XHand profile for a calibrated thumb/index precision pinch.
 
-WEART supplies thumb and index closure and thumb adduction, but no measured
-index lateral angle. The index lateral target here is a calibrated pinch pose,
-blended in only while both fingers close. Run one XHand retargeter at a time.
+WEART supplies thumb and index closure and thumb adduction on typed finger
+state topics, but no measured index lateral angle. The index lateral target
+here is a calibrated pinch pose, blended in only while both fingers close.
+The base XHand node owns the typed subscriptions. Run one retargeter at a time.
 """
 
 from __future__ import annotations

@@ -3,7 +3,7 @@
 WEART retargeting + Robotera XHAND EtherCAT bridge.
 
 It can operate in three modes:
-  - subscribe to the existing WEART raw String topics;
+  - subscribe to the typed WEART finger state topics;
   - map normalized WEART closure/adduction to the 12 XHAND joints;
   - standalone (default): map WEART and command XHAND directly;
   - lerobot_control_mode: publish the WEART proposal, but command hardware
@@ -14,7 +14,6 @@ It can operate in three modes:
 from __future__ import annotations
 
 import atexit
-import re
 import select
 import sys
 import termios
@@ -30,6 +29,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray, String
+from weart_interfaces.msg import WeartFingerState
 
 try:
     from xhand_controller import xhand_control
@@ -46,11 +46,6 @@ except Exception:
     except Exception:
         xhand_control = None
         XHAND_CONTROLLER_AVAILABLE = False
-
-FLOAT = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
-CLOSURE_RE = re.compile(rf"closure=({FLOAT})")
-ADDUCTION_RE = re.compile(rf"adduction=({FLOAT})")
-
 
 JOINT_NAMES = (
     "right_hand_thumb_bend_joint",
@@ -84,11 +79,15 @@ def clamp(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, x))
 
 
-def parse_weart_string(text: str) -> WeartSample:
-    closure_match = CLOSURE_RE.search(text)
-    adduction_match = ADDUCTION_RE.search(text)
-    closure = float(closure_match.group(1)) if closure_match else 0.0
-    adduction = float(adduction_match.group(1)) if adduction_match else 1.0
+def sample_from_message(msg: WeartFingerState, *, require_adduction: bool) -> WeartSample:
+    closure = float(msg.closure)
+    if not np.isfinite(closure):
+        raise ValueError("non-finite WEART closure")
+    if require_adduction and not msg.adduction_valid:
+        raise ValueError("WEART thumb adduction is unavailable")
+    adduction = float(msg.adduction) if msg.adduction_valid else 1.0
+    if not np.isfinite(adduction):
+        raise ValueError("non-finite WEART adduction")
     return WeartSample(
         closure=clamp(closure, 0.0, 1.0),
         adduction=clamp(adduction, 0.0, 1.0),
@@ -357,8 +356,8 @@ class WeartXHandDirectRetargetingNode(Node):
 
         for finger in ("thumb", "index", "middle"):
             self.create_subscription(
-                String,
-                f"/weart/{finger}/raw",
+                WeartFingerState,
+                f"/weart/{finger}/state",
                 lambda msg, finger_name=finger: self.weart_callback(finger_name, msg),
                 20,
             )
@@ -478,8 +477,16 @@ class WeartXHandDirectRetargetingNode(Node):
     def now_s(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
 
-    def weart_callback(self, finger_name: str, msg: String) -> None:
-        self.samples[finger_name] = parse_weart_string(msg.data)
+    def weart_callback(self, finger_name: str, msg: WeartFingerState) -> None:
+        try:
+            sample = sample_from_message(msg, require_adduction=finger_name == "thumb")
+        except ValueError as exc:
+            self.get_logger().warning(
+                f"Ignoring invalid WEART {finger_name} sample: {exc}",
+                throttle_duration_sec=1.0,
+            )
+            return
+        self.samples[finger_name] = sample
         self.last_rx_time[finger_name] = self.now_s()
         if finger_name not in self.seen_first_sample:
             self.seen_first_sample.add(finger_name)
