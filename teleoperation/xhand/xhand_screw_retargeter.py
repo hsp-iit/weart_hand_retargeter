@@ -4,6 +4,7 @@
 La macchina a stati e' in weart_xhand_screw_retargeter.py. Questo file usa
 una soglia di closure del pollice piu' bassa (0.20); le altre impostazioni,
 inclusa la corsa laterale dell'indice da +10 a -10 gradi, sono condivise.
+Eredita anche il caricamento delle librerie ROS necessario al Python EtherCAT.
 I parametri si possono modificare con
 --ros-args -p nome:=valore.
 """

@@ -5,7 +5,8 @@ Prima riconosce la posa di pinch, poi un'andata e ritorno dell'adduzione del
 pollice. Gia' mentre attende la conferma protegge le due flessioni del pollice
 XHand dalle variazioni spurie di closure; dopo la conferma accoppia anche
 l'adduzione laterale dell'indice q[3] al pollice q[0].
-Le sottoscrizioni ai messaggi WEART tipizzati sono ereditate dal nodo XHand base.
+Le sottoscrizioni ai messaggi WEART tipizzati e il caricamento delle relative
+librerie ROS per il Python con permessi EtherCAT sono ereditati dal nodo base.
 """
 
 from __future__ import annotations
@@ -34,13 +35,13 @@ class ScrewConfig:
     # Escursione richiesta sia all'andata sia al ritorno di q[0]. La finestra
     # impedisce che due movimenti distanti nel tempo attivino la modalita'.
     oscillation_min_excursion_rad: float = 0.12
-    oscillation_window_s: float = 1000000000000.0
+    oscillation_window_s: float = 2
 
     # La closure spuria durante il gesto non disattiva il blocco. Occorrono
     # dita aperte E adduzione quasi ferma per questi intervalli.
-    release_thumb_closure_max: float = 0.10
-    release_index_closure_min: float = 0.70
-    release_hold_s: float = 1.50
+    release_thumb_closure_max: float = 0.20
+    release_index_closure_min: float = 0.40
+    release_hold_s: float = 0.50
     adduction_quiet_delta_rad: float = 0.02
     adduction_quiet_s: float = 0.35
 
@@ -181,7 +182,7 @@ class ScrewStrokeSynergy:
                 self.pinch_candidate_since_s = None
 
         if self.phase == "monitor":
-            # self._remember_most_closed(q, thumb_closure)
+            self._remember_most_closed(q, thumb_closure)
             # Non si esce al primo calo di closure: e' proprio l'artefatto
             # WEART che vogliamo ignorare durante l'andata e ritorno.
             if now_s - self.monitor_started_s > cfg.oscillation_window_s:
@@ -193,14 +194,14 @@ class ScrewStrokeSynergy:
                 self.release_candidate_since_s = None
 
         if self.phase == "twist":
-            # self._remember_most_closed(q, thumb_closure)
+            self._remember_most_closed(q, thumb_closure)
             self._update_adduction_motion(q0, now_s)
             open_posture = (
                 thumb_closure <= cfg.release_thumb_closure_max
                 and index_closure <= cfg.release_index_closure_min
             )
-            quiet = now_s - self.last_adduction_motion_s >= cfg.adduction_quiet_s
-            if open_posture and quiet:
+            #quiet = now_s - self.last_adduction_motion_s >= cfg.adduction_quiet_s
+            if open_posture:
                 if self.release_candidate_since_s is None:
                     self.release_candidate_since_s = now_s
                 elif now_s - self.release_candidate_since_s >= cfg.release_hold_s:

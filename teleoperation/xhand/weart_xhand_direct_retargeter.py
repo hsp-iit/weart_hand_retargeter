@@ -14,6 +14,7 @@ It can operate in three modes:
 from __future__ import annotations
 
 import atexit
+import ctypes
 import select
 import sys
 import termios
@@ -25,10 +26,34 @@ from typing import Dict
 
 import numpy as np
 
+from ament_index_python.packages import get_package_prefix
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray, String
+
+
+def _load_weart_type_support() -> None:
+    """Make generated ROS libraries visible to the capability-enabled Python.
+
+    That interpreter runs in the dynamic linker's secure mode, which ignores
+    LD_LIBRARY_PATH. Load the workspace's message libraries by absolute path
+    so ROS can also resolve them when creating subscriptions.
+    """
+    lib_dir = Path(get_package_prefix("weart_interfaces")) / "lib"
+    for suffix in (
+        "rosidl_generator_c",
+        "rosidl_typesupport_introspection_c",
+        "rosidl_typesupport_fastrtps_c",
+        "rosidl_typesupport_c",
+    ):
+        ctypes.CDLL(
+            str(lib_dir / f"libweart_interfaces__{suffix}.so"),
+            mode=ctypes.RTLD_GLOBAL,
+        )
+
+
+_load_weart_type_support()
 from weart_interfaces.msg import WeartFingerState
 
 try:

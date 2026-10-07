@@ -4,7 +4,8 @@
 WEART supplies thumb and index closure and thumb adduction on typed finger
 state topics, but no measured index lateral angle. The index lateral target
 here is a calibrated pinch pose, blended in only while both fingers close.
-The base XHand node owns the typed subscriptions. Run one retargeter at a time.
+The base XHand node owns the typed subscriptions and loads their ROS libraries
+for the capability-enabled Python used by EtherCAT. Run one retargeter at a time.
 """
 
 from __future__ import annotations
