@@ -100,6 +100,7 @@ class CombinedController(Node):
                 ("xhand_deadband", 0.02),
                 ("xhand_smoothing_alpha", 0.35),
                 ("xhand_input_timeout_s", 0.5),
+                ("xhand_weart_max_force", 0.68),
                 ("weart_ip", WeArtCommon.DEFAULT_IP_ADDRESS),
                 ("weart_port", WeArtCommon.DEFAULT_TCP_PORT),
                 ("hand_side", "Right"),
@@ -175,6 +176,9 @@ class CombinedController(Node):
             self.xhand_deadband = float(self.get_parameter("xhand_deadband").value)
             self.xhand_smoothing_alpha = float(self.get_parameter("xhand_smoothing_alpha").value)
             self._force_timeout_s = float(self.get_parameter("xhand_input_timeout_s").value)
+            self.xhand_weart_max_force = float(self.get_parameter("xhand_weart_max_force").value)
+            if not 0.0 < self.xhand_weart_max_force <= 1.0:
+                raise ValueError("xhand_weart_max_force must be in (0, 1]")
             self._xhand_smoothed = {finger_name: 0.0 for finger_name in FINGERS}
             self._xhand_last_log = 0.0
             self._tactile_subscriptions = [
@@ -464,7 +468,9 @@ class CombinedController(Node):
         publisher (teleoperation/weart_xhand_direct_retargeter.py) already
         normalizes each value to [0, 1] and orders them [thumb, index,
         middle], so this only applies gain/smoothing/deadband before driving
-        the same haptic effects the gelsight backend uses.
+        the same haptic effects the gelsight backend uses. The resulting
+        [0, 1] value is scaled by xhand_weart_max_force, the top of the range
+        over which the WEART thimbles still give distinguishable feedback.
         """
         values = list(message.data)
         if len(values) < len(FINGERS):
@@ -487,11 +493,12 @@ class CombinedController(Node):
             )
             value = max(0.0, min(1.0, value))
             self._xhand_smoothed[finger_name] = value
-            sent[finger_name] = value
             if value <= self.xhand_deadband:
+                sent[finger_name] = 0.0
                 self._stop_effect(finger_name)
             else:
-                self._send_force(finger_name, value)
+                sent[finger_name] = value * self.xhand_weart_max_force
+                self._send_force(finger_name, sent[finger_name])
 
         if self.force_log_period_s > 0.0 and now - self._xhand_last_log >= self.force_log_period_s:
             self._xhand_last_log = now

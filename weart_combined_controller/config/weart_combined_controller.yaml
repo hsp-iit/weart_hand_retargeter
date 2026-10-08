@@ -48,6 +48,12 @@
 #   haptic effect is stopped, exponential-smoothing factor (higher = less
 #   smoothing), and how long without a new message before forces are reset
 #   to zero.
+#
+# xhand_weart_max_force (tactile_sensor: xhand only):
+#   WEART force sent at full XHAND contact. The normalized [0, 1] value
+#   (after gain, smoothing and deadband) is multiplied by this factor, so
+#   XHAND tactile values map onto [0, xhand_weart_max_force]. Must be in
+#   (0, 1]; 0.68 is where the WEART thimbles stop giving extra feedback.
 weart_combined_controller:
   ros__parameters:
     weart_ip: "127.0.0.1"
@@ -71,6 +77,7 @@ weart_combined_controller:
     xhand_deadband: 0.02
     xhand_smoothing_alpha: 0.35
     xhand_input_timeout_s: 0.5
+    xhand_weart_max_force: 0.68
 
 # Example XHAND setup: set
 #   hand_control: "xhand"
