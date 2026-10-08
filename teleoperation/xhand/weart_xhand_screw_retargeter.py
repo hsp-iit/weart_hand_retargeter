@@ -3,8 +3,9 @@
 
 Prima riconosce la posa di pinch, poi un'andata e ritorno dell'adduzione del
 pollice. Gia' mentre attende la conferma protegge le due flessioni del pollice
-XHand dalle variazioni spurie di closure; dopo la conferma accoppia anche
-l'adduzione laterale dell'indice q[3] al pollice q[0].
+XHand dalle variazioni spurie di closure. Da monitor in poi l'adduzione
+laterale dell'indice q[3] segue il target del pollice q[0] tra due estremi
+configurati; in ready conserva l'ultima posa solo se arriva da monitor.
 Le sottoscrizioni ai messaggi WEART tipizzati e il caricamento delle relative
 librerie ROS per il Python con permessi EtherCAT sono ereditati dal nodo base.
 """
@@ -35,35 +36,27 @@ class ScrewConfig:
     # Escursione richiesta sia all'andata sia al ritorno di q[0]. La finestra
     # impedisce che due movimenti distanti nel tempo attivino la modalita'.
     oscillation_min_excursion_rad: float = 0.12
-    oscillation_window_s: float = 2
+    oscillation_window_s: float = 1
 
-    # La closure spuria durante il gesto non disattiva il blocco. Occorrono
-    # dita aperte E adduzione quasi ferma per questi intervalli.
+    # La closure spuria durante il gesto non disattiva il blocco: entrambe le
+    # dita devono risultare aperte per release_hold_s.
     release_thumb_closure_max: float = 0.20
-    release_index_closure_min: float = 0.40
+    release_index_closure_max: float = 0.40
     release_hold_s: float = 0.50
-    adduction_quiet_delta_rad: float = 0.02
-    adduction_quiet_s: float = 0.35
 
-    # q[3] e' limitato dalla XHand a circa -10/+10 gradi. La posa iniziale
-    # dipende dal lato da cui parte il pollice: adduzione WEART esterna
-    # (>= 0.55) -> +10 gradi, interna (< 0.45) -> -10 gradi. Dopo
-    # index_sweep_thumb_rad di movimento verso l'altro lato q[3] raggiunge
-    # l'estremo opposto. Il valore 0.35 rad e' una prima taratura.
-    index_rest_rad: float = 0.0
-    index_grasp_rad: float = float(UPPER[3])
-    index_end_rad: float = float(LOWER[3])
-    index_sweep_thumb_rad: float = 0.35
-    thumb_external_adduction_min: float = 0.42
-    thumb_internal_adduction_max: float = 0.37
+    # Mappatura attiva in monitor e twist: q[0] da 0.5 a 1.8 rad porta
+    # q[3] da -10 a +10 gradi. Fuori dall'intervallo q[3] resta al limite.
+    thumb_index_min_rad: float = 0.5
+    thumb_index_max_rad: float = 1.8
+    index_at_thumb_min_rad: float = float(LOWER[3])
+    index_at_thumb_max_rad: float = float(UPPER[3])
 
     def __post_init__(self) -> None:
         if not np.isfinite(tuple(vars(self).values())).all():
             raise ValueError("Tutti i parametri screw devono essere finiti")
         for name in (
             "grasp_on_thumb_closure", "grasp_on_index_min_closure",
-            "release_thumb_closure_max", "release_index_closure_min",
-            "thumb_external_adduction_min", "thumb_internal_adduction_max",
+            "release_thumb_closure_max", "release_index_closure_max",
         ):
             if not 0.0 <= getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} deve essere in [0, 1]")
@@ -73,20 +66,24 @@ class ScrewConfig:
             raise ValueError("grasp_on_index_min_closure deve essere maggiore di zero")
         for name in (
             "pinch_hold_s", "oscillation_min_excursion_rad", "oscillation_window_s",
-            "release_hold_s", "adduction_quiet_delta_rad", "adduction_quiet_s",
-            "index_sweep_thumb_rad",
+            "release_hold_s",
         ):
             if getattr(self, name) <= 0.0:
                 raise ValueError(f"{name} deve essere positivo")
+        if not 0.0 <= self.thumb_index_min_rad < self.thumb_index_max_rad <= UPPER[0]:
+            raise ValueError(
+                f"Intervallo del pollice fuori da [0, {UPPER[0]}] rad "
+                "o con estremi invertiti"
+            )
         if not all(
             LOWER[3] <= angle <= UPPER[3]
-            for angle in (self.index_rest_rad, self.index_grasp_rad, self.index_end_rad)
+            for angle in (self.index_at_thumb_min_rad, self.index_at_thumb_max_rad)
         ):
             raise ValueError(f"Posa indice fuori da [{LOWER[3]}, {UPPER[3]}] rad")
-        if self.thumb_internal_adduction_max >= self.thumb_external_adduction_min:
+        if self.index_at_thumb_min_rad >= self.index_at_thumb_max_rad:
             raise ValueError(
-                "thumb_internal_adduction_max deve essere minore di "
-                "thumb_external_adduction_min"
+                "index_at_thumb_min_rad deve essere minore di "
+                "index_at_thumb_max_rad"
             )
 
 
@@ -94,46 +91,40 @@ class ScrewStrokeSynergy:
     """Stati ready -> monitor -> twist -> ready.
 
     ready attende il pinch; monitor blocca provvisoriamente q[1:3] e attende
-    l'andata/ritorno; monitor e twist accoppiano q[3] a q[0].
+    l'andata/ritorno. q[3] segue q[0] solo in monitor e twist.
     """
 
     def __init__(self, config: ScrewConfig):
         self.config = config
+        self.phase: str | None = None
+        self.previous_phase: str | None = None
+        self.last_index_target_rad = 0.0
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, *, keep_index: bool = False) -> None:
+        self.previous_phase = self.phase
+        if not keep_index:
+            self.last_index_target_rad = 0.0
         self.phase = "ready"
         self.pinch_candidate_since_s: float | None = None
         self.monitor_started_s = 0.0
         self.thumb_reference_rad = 0.0
-        self.index_start_rad = self.config.index_rest_rad
         self.stroke_direction = 0
         self.stroke_extreme_rad = 0.0
         self.max_thumb_closure = 0.0
         self.thumb_closed_joints = np.zeros(2, dtype=float)
-        self.quiet_reference_rad = 0.0
-        self.last_adduction_motion_s = 0.0
         self.release_candidate_since_s: float | None = None
 
     def _start_monitor(
         self,
         q: np.ndarray,
         closure: float,
-        thumb_adduction: float,
         now_s: float,
     ) -> None:
+        self.previous_phase = self.phase
         self.phase = "monitor"
         self.monitor_started_s = now_s
         self.thumb_reference_rad = float(q[0])
-        # Nella fascia 0.45--0.55 il lato non e' esplicitamente classificato
-        # dal sensore; mantenere +10 evita uno scatto rispetto alla posa di
-        # pinch normale. Fuori dalla fascia valgono le due condizioni richieste.
-        if thumb_adduction < self.config.thumb_internal_adduction_max:
-            self.index_start_rad = self.config.index_grasp_rad
-        elif thumb_adduction >= self.config.thumb_external_adduction_min:
-            self.index_start_rad = self.config.index_end_rad
-        else:
-            self.index_start_rad = self.config.index_grasp_rad
         self.stroke_direction = 0
         self.stroke_extreme_rad = float(q[0])
         self.max_thumb_closure = closure
@@ -161,18 +152,10 @@ class ScrewStrokeSynergy:
         self.stroke_extreme_rad = min(self.stroke_extreme_rad, q0)
         return q0 - self.stroke_extreme_rad >= minimum
 
-    def _update_adduction_motion(self, q0: float, now_s: float) -> None:
-        # Il riferimento mobile intercetta anche un moto lento composto da
-        # piccoli passi, che un confronto fra due soli campioni perderebbe.
-        if abs(q0 - self.quiet_reference_rad) >= self.config.adduction_quiet_delta_rad:
-            self.quiet_reference_rad = q0
-            self.last_adduction_motion_s = now_s
-
     def target(
         self,
         direct_target: np.ndarray,
         thumb_closure: float,
-        thumb_adduction: float,
         index_closure: float,
         now_s: float,
     ) -> np.ndarray:
@@ -184,10 +167,9 @@ class ScrewStrokeSynergy:
         q = np.asarray(direct_target, dtype=float).copy()
         if q.shape != (12,) or not np.isfinite(q).all():
             raise ValueError("direct_target deve contenere 12 valori finiti")
-        if not np.isfinite([thumb_closure, thumb_adduction, index_closure, now_s]).all():
+        if not np.isfinite([thumb_closure, index_closure, now_s]).all():
             raise ValueError("Closure e tempo devono essere finiti")
         thumb_closure = float(np.clip(thumb_closure, 0.0, 1.0))
-        thumb_adduction = float(np.clip(thumb_adduction, 0.0, 1.0))
         index_closure = float(np.clip(index_closure, 0.0, 1.0))
         q0 = float(q[0])
         cfg = self.config
@@ -201,7 +183,7 @@ class ScrewStrokeSynergy:
                 if self.pinch_candidate_since_s is None:
                     self.pinch_candidate_since_s = now_s
                 elif now_s - self.pinch_candidate_since_s >= cfg.pinch_hold_s:
-                    self._start_monitor(q, thumb_closure, thumb_adduction, now_s)
+                    self._start_monitor(q, thumb_closure, now_s)
             else:
                 self.pinch_candidate_since_s = None
 
@@ -210,21 +192,18 @@ class ScrewStrokeSynergy:
             # Non si esce al primo calo di closure: e' proprio l'artefatto
             # WEART che vogliamo ignorare durante l'andata e ritorno.
             if now_s - self.monitor_started_s > cfg.oscillation_window_s:
-                self.reset()
+                self.reset(keep_index=True)
             elif self._saw_forward_and_back(q0):
+                self.previous_phase = self.phase
                 self.phase = "twist"
-                self.quiet_reference_rad = q0
-                self.last_adduction_motion_s = now_s
                 self.release_candidate_since_s = None
 
         if self.phase == "twist":
             self._remember_most_closed(q, thumb_closure)
-            self._update_adduction_motion(q0, now_s)
             open_posture = (
                 thumb_closure <= cfg.release_thumb_closure_max
-                and index_closure <= cfg.release_index_closure_min
+                and index_closure <= cfg.release_index_closure_max
             )
-            #quiet = now_s - self.last_adduction_motion_s >= cfg.adduction_quiet_s
             if open_posture:
                 if self.release_candidate_since_s is None:
                     self.release_candidate_since_s = now_s
@@ -238,22 +217,21 @@ class ScrewStrokeSynergy:
             # altrimenti il primo mezzo movimento aprirebbe la XHand.
             # Una closure ancora maggiore aggiorna il valore bloccato.
             q[1:3] = self.thumb_closed_joints
-            # Pollice esterno: q[0] cresce verso adduzione WEART 0 e indice
-            # +10 -> -10. Pollice interno: q[0] diminuisce verso l'esterno e
-            # indice -10 -> +10. La formula gestisce anche il ritorno.
-            index_range_rad = cfg.index_grasp_rad - cfg.index_end_rad
-            q[3] = self.index_start_rad - index_range_rad * (
-                (q0 - self.thumb_reference_rad) / cfg.index_sweep_thumb_rad
+            thumb_fraction = float(np.clip(
+                (q0 - cfg.thumb_index_min_rad)
+                / (cfg.thumb_index_max_rad - cfg.thumb_index_min_rad),
+                0.0,
+                1.0,
+            ))
+            q[3] = cfg.index_at_thumb_min_rad + thumb_fraction * (
+                cfg.index_at_thumb_max_rad - cfg.index_at_thumb_min_rad
             )
+            self.last_index_target_rad = float(q[3])
         else:
-            # Prima del pinch, accompagna l'indice da riposo a +10 gradi
-            # secondo il dito meno vicino alla sua soglia di presa.
-            t = float(np.clip(min(
-                thumb_closure / cfg.grasp_on_thumb_closure,
-                index_closure / cfg.grasp_on_index_min_closure,
-            ), 0.0, 1.0))
-            t = t * t * (3.0 - 2.0 * t)  # smoothstep: nessuno scatto alle soglie
-            q[3] = cfg.index_rest_rad + t * (cfg.index_grasp_rad - cfg.index_rest_rad)
+            # Dopo un timeout di monitor, resta nell'ultima posa. Dopo twist
+            # o un reset esplicito torna alla posa neutra.
+            print(self.previous_phase, self.phase, self.last_index_target_rad)
+            q[3] = self.last_index_target_rad if self.previous_phase == "monitor" else 0.0
 
         # q[3] resta in circa -10/+10 gradi; anche gli altri giunti sono limitati.
         return np.clip(q, LOWER, UPPER)
@@ -286,9 +264,11 @@ class WeartXHandScrewNode(WeartXHandDirectRetargetingNode):
         self.get_logger().info(
             "Screw profile: oscillazione minima "
             f"{self.synergy.config.oscillation_min_excursion_rad:.3f} rad, "
-            f"corsa indice {self.synergy.config.index_sweep_thumb_rad:.3f} rad; "
-            f"esterno >= {self.synergy.config.thumb_external_adduction_min:.2f}, "
-            f"interno < {self.synergy.config.thumb_internal_adduction_max:.2f}"
+            "indice attivo da monitor: "
+            f"q0={self.synergy.config.thumb_index_min_rad:.3f} -> "
+            f"q3={self.synergy.config.index_at_thumb_min_rad:.3f}, "
+            f"q0={self.synergy.config.thumb_index_max_rad:.3f} -> "
+            f"q3={self.synergy.config.index_at_thumb_max_rad:.3f} rad"
         )
 
     def screw_reset_callback(self, _msg: Empty) -> None:
@@ -309,7 +289,6 @@ class WeartXHandScrewNode(WeartXHandDirectRetargetingNode):
         q = self.synergy.target(
             q,
             self.samples["thumb"].closure,
-            self.samples["thumb"].adduction,
             self.samples["index"].closure,
             now_s,
         )
@@ -319,7 +298,8 @@ class WeartXHandScrewNode(WeartXHandDirectRetargetingNode):
         if self.synergy.phase != self.last_logged_phase:
             self.get_logger().info(
                 f"Screw phase: {self.synergy.phase} | "
-                f"thumb max closure={self.synergy.max_thumb_closure:.3f}"
+                f"thumb max closure={self.synergy.max_thumb_closure:.3f} | "
+                f"previous phase={self.last_logged_phase}"
             )
             self.last_logged_phase = self.synergy.phase
         return q

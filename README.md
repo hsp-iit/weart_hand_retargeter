@@ -19,13 +19,15 @@ hang or fail.
 ## Build
 
 ```bash
-cd ~/ros2_ws/src
-# Copy both weart_interfaces and weart_combined_controller here.
-cd ~/ros2_ws
-rosdep install --from-paths src --ignore-src -r -y
-colcon build --symlink-install --packages-select weart_interfaces weart_combined_controller
+cd ~/weart_hand_retargeter
+pixi shell
+colcon build --symlink-install
 source install/setup.bash
 ```
+
+`external/` contains LEAP sources and local backups used outside this ROS 2
+build. Its `COLCON_IGNORE` file keeps those packages out of colcon discovery;
+the LEAP C++ Python extension is built separately.
 
 ## Run
 
@@ -120,32 +122,32 @@ The profile has three phases, published on `/xhand/screw_phase`:
 
 1. `ready`: thumb closure at least `grasp_on_thumb_closure` and index closure
    at least `grasp_on_index_min_closure` must persist for `pinch_hold_s`.
-   Index lateral adduction approaches +10 degrees as both fingers close.
 2. `monitor`: thumb flexion `q[1]` and `q[2]` is provisionally held at the
    largest closure seen since pinch detection, so the first half of a screw
-   stroke cannot open the robot thumb. The thumb adduction target `q[0]` must
-   travel at least
-   `oscillation_min_excursion_rad` one way and then back by the same amount,
-   within `oscillation_window_s`. If it does not, normal closure mapping resumes.
+   stroke cannot open the robot thumb. Move the thumb adduction target `q[0]`
+   at least `oscillation_min_excursion_rad` one way and back by the same amount
+   within `oscillation_window_s` to enter `twist`. Otherwise the profile
+   returns to `ready` while holding the last index adduction target.
 3. `twist`: thumb flexion targets `q[1]` and `q[2]` stay at their largest
-   saved values even if WEART closure drops. Thumb adduction `q[0]` still follows
-   WEART. Both `monitor` and `twist` map its displacement from the pinch pose
-   to index adduction `q[3]`. With initial WEART thumb adduction >= `0.55`,
-   the index starts at +10 degrees and reaches -10 while thumb adduction moves
-   toward 0. With initial adduction < `0.45`, it starts at -10 and reaches
-   +10 while the thumb moves outward. The mapping is linear over
-   `index_sweep_thumb_rad`, clipped at either end, and retraces on return.
-   A newly observed, larger thumb closure raises the held flexion target.
+   saved values even if WEART closure drops. A newly observed, larger thumb
+   closure raises the held flexion target.
 
-WEART closure drops during the screw motion no longer end the `twist` phase.
-The profile returns to `ready` only if the thumb looks open, the index looks
-released, and the adduction has been quiet before that open posture persists
-for `release_hold_s`. Default release thresholds are thumb closure `<= 0.10`,
-index closure `>= 0.70`, adduction change below `0.02` rad for `0.35` s, then
-an open hold of `1.50` s. These values are starting points and can be set with
-ROS parameters. The oscillation threshold is `0.12` rad each way within `3.0`
-s. The supplied closure logs do not include thumb adduction, so this amplitude
-must be checked against a recording of that signal.
+In initial `ready`, index adduction `q[3]` stays at `0`. If `monitor` times
+out, `ready` keeps the last index target; after `twist` or an explicit reset,
+the index returns to `0`. From `monitor` onward, one
+continuous mapping sends thumb target `q[0] = 0.5` rad to index target
+`q[3] = -0.174` rad and `q[0] = 1.8` rad to `q[3] = +0.174` rad. The index
+follows thumb movement in either direction during `monitor` and `twist`.
+Values outside the thumb interval keep the index at the corresponding joint
+limit. The mapping points can be tuned with `thumb_index_min_rad`,
+`thumb_index_max_rad`, `index_at_thumb_min_rad`, and
+`index_at_thumb_max_rad`.
+
+WEART closure drops during the screw motion do not end `twist`. The profile
+returns to `ready` when thumb closure is `<= 0.20` and index closure is
+`<= 0.40` for `0.50` s. The default oscillation threshold is `0.12` rad in
+each direction within `2.0` s. These thresholds can be adjusted with ROS
+parameters.
 
 Both scripts currently default to hardware output enabled. For a dry run:
 
@@ -155,10 +157,11 @@ python3 teleoperation/xhand/xhand_screw_retargeter.py \
 ```
 
 Use `ros2 topic echo /xhand/screw_phase` to check detection and inspect
-`/xhand/target_joint_positions` for `q[1]`, `q[2]` and `q[3]`. The index limit
-is about `[-10°, +10°]` (`[-0.174, 0.174]` rad). The initial thumb sweep
-setting is `0.35` rad. Tune `index_sweep_thumb_rad` to the measured thumb
-excursion; the supplied logs do not contain adduction values.
+`/xhand/target_joint_positions` for `q[0]`, `q[1]`, `q[2]` and `q[3]`. Check
+that `q[3]` stays at zero in initial `ready`, holds its last position after a
+`monitor` timeout, and increases with `q[0]` in `monitor` and `twist`. The
+index limit is about `[-10°, +10°]`
+(`[-0.174, 0.174]` rad).
 The held pose can also be cleared explicitly with
 `ros2 topic pub --once /xhand/screw_reset std_msgs/msg/Empty '{}'`.
 The mapping does not measure object rotation or contact: keeping the thumb
