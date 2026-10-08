@@ -130,11 +130,12 @@ The profile has three phases, published on `/xhand/screw_phase`:
 3. `twist`: thumb flexion targets `q[1]` and `q[2]` stay at their largest
    saved values even if WEART closure drops. Thumb adduction `q[0]` still follows
    WEART. Both `monitor` and `twist` map its displacement from the pinch pose
-   to index adduction `q[3]`: +10 degrees at the pinch pose, -10 degrees after
-   `index_sweep_thumb_rad` of thumb travel in `index_sweep_direction`. The
-   mapping is linear and clipped at either end. On the return stroke the index
-   follows the same path backward. A newly observed, larger thumb closure
-   raises the held flexion target.
+   to index adduction `q[3]`. With initial WEART thumb adduction >= `0.55`,
+   the index starts at +10 degrees and reaches -10 while thumb adduction moves
+   toward 0. With initial adduction < `0.45`, it starts at -10 and reaches
+   +10 while the thumb moves outward. The mapping is linear over
+   `index_sweep_thumb_rad`, clipped at either end, and retraces on return.
+   A newly observed, larger thumb closure raises the held flexion target.
 
 WEART closure drops during the screw motion no longer end the `twist` phase.
 The profile returns to `ready` only if the thumb looks open, the index looks
@@ -156,11 +157,8 @@ python3 teleoperation/xhand/xhand_screw_retargeter.py \
 Use `ros2 topic echo /xhand/screw_phase` to check detection and inspect
 `/xhand/target_joint_positions` for `q[1]`, `q[2]` and `q[3]`. The index limit
 is about `[-10°, +10°]` (`[-0.174, 0.174]` rad). The initial thumb sweep
-setting is `0.35` rad, and the default direction is increasing XHand `q[0]`
-(decreasing WEART thumb adduction). Set `index_sweep_direction:=-1.0` if the
-desired screw stroke moves `q[0]` in the opposite direction. Tune
-`index_sweep_thumb_rad` to the measured thumb excursion; the supplied logs do
-not contain adduction values.
+setting is `0.35` rad. Tune `index_sweep_thumb_rad` to the measured thumb
+excursion; the supplied logs do not contain adduction values.
 The held pose can also be cleared explicitly with
 `ros2 topic pub --once /xhand/screw_reset std_msgs/msg/Empty '{}'`.
 The mapping does not measure object rotation or contact: keeping the thumb

@@ -46,6 +46,10 @@ def _load_weart_type_support() -> None:
         "rosidl_typesupport_introspection_c",
         "rosidl_typesupport_fastrtps_c",
         "rosidl_typesupport_c",
+        # rclpy dynamically imports this extension when creating the first
+        # WeartFingerState subscription.  The EtherCAT capability-enabled
+        # interpreter ignores LD_LIBRARY_PATH, so preload it by full path too.
+        "rosidl_generator_py",
     ):
         ctypes.CDLL(
             str(lib_dir / f"libweart_interfaces__{suffix}.so"),
@@ -89,7 +93,7 @@ JOINT_NAMES = (
 
 # Limits from robotera/xhand1/urdf/Xhand-urdf/xhand_right/urdf/xhand_right.urdf
 LOWER = np.array([0.0, -0.698, 0.0, -0.174, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-UPPER = np.array([1.570, 1.570, 1.570, 0.174, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919])
+UPPER = np.array([1.833, 1.570, 1.570, 0.174, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919])
 VELOCITY = np.array([8.63, 8.63, 14.38, 14.38, 8.63, 14.38, 8.63, 14.38, 8.63, 14.38, 8.63, 14.38])
 TACTILE_SENSOR_IDS = tuple(range(0x11, 0x16))
 

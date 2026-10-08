@@ -45,15 +45,17 @@ class ScrewConfig:
     adduction_quiet_delta_rad: float = 0.02
     adduction_quiet_s: float = 0.35
 
-    # q[3] e' limitato dalla XHand a circa -10/+10 gradi. All'inizio del
-    # pinch parte da +10 gradi; dopo index_sweep_thumb_rad di movimento di
-    # q[0] nel verso scelto arriva a -10 gradi. Il valore 0.35 rad e' una
-    # prima taratura: va confrontato con l'escursione WEART reale.
+    # q[3] e' limitato dalla XHand a circa -10/+10 gradi. La posa iniziale
+    # dipende dal lato da cui parte il pollice: adduzione WEART esterna
+    # (>= 0.55) -> +10 gradi, interna (< 0.45) -> -10 gradi. Dopo
+    # index_sweep_thumb_rad di movimento verso l'altro lato q[3] raggiunge
+    # l'estremo opposto. Il valore 0.35 rad e' una prima taratura.
     index_rest_rad: float = 0.0
     index_grasp_rad: float = float(UPPER[3])
     index_end_rad: float = float(LOWER[3])
     index_sweep_thumb_rad: float = 0.35
-    index_sweep_direction: float = 1.0
+    thumb_external_adduction_min: float = 0.42
+    thumb_internal_adduction_max: float = 0.37
 
     def __post_init__(self) -> None:
         if not np.isfinite(tuple(vars(self).values())).all():
@@ -61,6 +63,7 @@ class ScrewConfig:
         for name in (
             "grasp_on_thumb_closure", "grasp_on_index_min_closure",
             "release_thumb_closure_max", "release_index_closure_min",
+            "thumb_external_adduction_min", "thumb_internal_adduction_max",
         ):
             if not 0.0 <= getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} deve essere in [0, 1]")
@@ -80,8 +83,11 @@ class ScrewConfig:
             for angle in (self.index_rest_rad, self.index_grasp_rad, self.index_end_rad)
         ):
             raise ValueError(f"Posa indice fuori da [{LOWER[3]}, {UPPER[3]}] rad")
-        if self.index_sweep_direction not in (-1.0, 1.0):
-            raise ValueError("index_sweep_direction deve essere -1 oppure +1")
+        if self.thumb_internal_adduction_max >= self.thumb_external_adduction_min:
+            raise ValueError(
+                "thumb_internal_adduction_max deve essere minore di "
+                "thumb_external_adduction_min"
+            )
 
 
 class ScrewStrokeSynergy:
@@ -100,6 +106,7 @@ class ScrewStrokeSynergy:
         self.pinch_candidate_since_s: float | None = None
         self.monitor_started_s = 0.0
         self.thumb_reference_rad = 0.0
+        self.index_start_rad = self.config.index_rest_rad
         self.stroke_direction = 0
         self.stroke_extreme_rad = 0.0
         self.max_thumb_closure = 0.0
@@ -108,10 +115,25 @@ class ScrewStrokeSynergy:
         self.last_adduction_motion_s = 0.0
         self.release_candidate_since_s: float | None = None
 
-    def _start_monitor(self, q: np.ndarray, closure: float, now_s: float) -> None:
+    def _start_monitor(
+        self,
+        q: np.ndarray,
+        closure: float,
+        thumb_adduction: float,
+        now_s: float,
+    ) -> None:
         self.phase = "monitor"
         self.monitor_started_s = now_s
         self.thumb_reference_rad = float(q[0])
+        # Nella fascia 0.45--0.55 il lato non e' esplicitamente classificato
+        # dal sensore; mantenere +10 evita uno scatto rispetto alla posa di
+        # pinch normale. Fuori dalla fascia valgono le due condizioni richieste.
+        if thumb_adduction < self.config.thumb_internal_adduction_max:
+            self.index_start_rad = self.config.index_grasp_rad
+        elif thumb_adduction >= self.config.thumb_external_adduction_min:
+            self.index_start_rad = self.config.index_end_rad
+        else:
+            self.index_start_rad = self.config.index_grasp_rad
         self.stroke_direction = 0
         self.stroke_extreme_rad = float(q[0])
         self.max_thumb_closure = closure
@@ -150,6 +172,7 @@ class ScrewStrokeSynergy:
         self,
         direct_target: np.ndarray,
         thumb_closure: float,
+        thumb_adduction: float,
         index_closure: float,
         now_s: float,
     ) -> np.ndarray:
@@ -161,9 +184,10 @@ class ScrewStrokeSynergy:
         q = np.asarray(direct_target, dtype=float).copy()
         if q.shape != (12,) or not np.isfinite(q).all():
             raise ValueError("direct_target deve contenere 12 valori finiti")
-        if not np.isfinite([thumb_closure, index_closure, now_s]).all():
+        if not np.isfinite([thumb_closure, thumb_adduction, index_closure, now_s]).all():
             raise ValueError("Closure e tempo devono essere finiti")
         thumb_closure = float(np.clip(thumb_closure, 0.0, 1.0))
+        thumb_adduction = float(np.clip(thumb_adduction, 0.0, 1.0))
         index_closure = float(np.clip(index_closure, 0.0, 1.0))
         q0 = float(q[0])
         cfg = self.config
@@ -177,7 +201,7 @@ class ScrewStrokeSynergy:
                 if self.pinch_candidate_since_s is None:
                     self.pinch_candidate_since_s = now_s
                 elif now_s - self.pinch_candidate_since_s >= cfg.pinch_hold_s:
-                    self._start_monitor(q, thumb_closure, now_s)
+                    self._start_monitor(q, thumb_closure, thumb_adduction, now_s)
             else:
                 self.pinch_candidate_since_s = None
 
@@ -214,22 +238,13 @@ class ScrewStrokeSynergy:
             # altrimenti il primo mezzo movimento aprirebbe la XHand.
             # Una closure ancora maggiore aggiorna il valore bloccato.
             q[1:3] = self.thumb_closed_joints
-            # La corsa parte da +10 gradi nel punto di pinch e arriva a
-            # -10 gradi dopo l'escursione configurata del pollice. Il clip
-            # mantiene q[3] agli estremi se il pollice va oltre; al ritorno
-            # q[3] percorre la stessa traiettoria in verso opposto.
-            progress = np.clip(
-                cfg.index_sweep_direction * (q0 - self.thumb_reference_rad)
-                / cfg.index_sweep_thumb_rad,
-                -0.17,
-                0.17,
+            # Pollice esterno: q[0] cresce verso adduzione WEART 0 e indice
+            # +10 -> -10. Pollice interno: q[0] diminuisce verso l'esterno e
+            # indice -10 -> +10. La formula gestisce anche il ritorno.
+            index_range_rad = cfg.index_grasp_rad - cfg.index_end_rad
+            q[3] = self.index_start_rad - index_range_rad * (
+                (q0 - self.thumb_reference_rad) / cfg.index_sweep_thumb_rad
             )
-            #print(f"Pinch progress: {progress:.3f}, index lateral: {q[3]:.3f} rad")
-            print(self.thumb_reference_rad, q0, cfg.index_sweep_thumb_rad, progress )
-            
-            q[3] = progress
-            #print q3
-            print(f"Pinch progress: {progress:.3f}, index lateral: {q[3]:.3f} rad")
         else:
             # Prima del pinch, accompagna l'indice da riposo a +10 gradi
             # secondo il dito meno vicino alla sua soglia di presa.
@@ -271,8 +286,9 @@ class WeartXHandScrewNode(WeartXHandDirectRetargetingNode):
         self.get_logger().info(
             "Screw profile: oscillazione minima "
             f"{self.synergy.config.oscillation_min_excursion_rad:.3f} rad, "
-            f"corsa indice {self.synergy.config.index_sweep_thumb_rad:.3f} rad "
-            f"nel verso {self.synergy.config.index_sweep_direction:+.0f} di q[0]"
+            f"corsa indice {self.synergy.config.index_sweep_thumb_rad:.3f} rad; "
+            f"esterno >= {self.synergy.config.thumb_external_adduction_min:.2f}, "
+            f"interno < {self.synergy.config.thumb_internal_adduction_max:.2f}"
         )
 
     def screw_reset_callback(self, _msg: Empty) -> None:
@@ -293,6 +309,7 @@ class WeartXHandScrewNode(WeartXHandDirectRetargetingNode):
         q = self.synergy.target(
             q,
             self.samples["thumb"].closure,
+            self.samples["thumb"].adduction,
             self.samples["index"].closure,
             now_s,
         )
