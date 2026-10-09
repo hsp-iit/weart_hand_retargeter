@@ -29,20 +29,20 @@ class ScrewConfig:
 
     # Nei log di svitamento il pollice chiuso era circa 0.57-0.59, l'indice
     # circa 0.39-0.53. Una posa candidata deve durare pinch_hold_s.
-    grasp_on_thumb_closure: float = 0.40
-    grasp_on_index_min_closure: float = 0.45
+    grasp_on_thumb_closure: float = 0.3
+    grasp_on_index_min_closure: float = 0.2
     pinch_hold_s: float = 0.3
 
     # Escursione richiesta sia all'andata sia al ritorno di q[0]. La finestra
     # impedisce che due movimenti distanti nel tempo attivino la modalita'.
-    oscillation_min_excursion_rad: float = 0.12
+    oscillation_min_excursion_rad: float = 0.000000000001
     oscillation_window_s: float = 1
 
     # La closure spuria durante il gesto non disattiva il blocco: entrambe le
     # dita devono risultare aperte per release_hold_s.
     release_thumb_closure_max: float = 0.20
     release_index_closure_max: float = 0.40
-    release_hold_s: float = 0.50
+    release_hold_s: float = 0.25
 
     # Mappatura attiva in monitor e twist: q[0] da 0.5 a 1.8 rad porta
     # q[3] da -10 a +10 gradi. Fuori dall'intervallo q[3] resta al limite.

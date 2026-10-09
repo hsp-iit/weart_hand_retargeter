@@ -332,7 +332,7 @@ class WeartXHandDirectRetargetingNode(Node):
         self.declare_parameter("voice_tactile_reset_phrase", "azzera")
         # In this mode WEART only generates proposed joint targets. LeRobot
         # must echo them through replay_joint_topic before EtherCAT is driven.
-        self.declare_parameter("lerobot_control_mode", False)
+        self.declare_parameter("lerobot_control_mode", True)
         self.declare_parameter("replay_mode", False)
         self.declare_parameter("replay_joint_topic", "/xhand/replay_joint_positions")
 
