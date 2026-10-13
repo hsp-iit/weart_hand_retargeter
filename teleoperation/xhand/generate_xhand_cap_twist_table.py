@@ -57,11 +57,17 @@ CAP_AXIS = np.array([0.6114, 0.5221, 0.5946])
 GRIP_DIRECTION = np.array([-0.1828, -0.6378, 0.7482])
 CAP_CENTER_50MM = np.array([0.0623, 0.0490, 0.1252])
 # Spostamento del centro per metro di diametro in meno, lungo la direzione di
-# presa e lungo la tangente: conserva la corsa anche sui tappi piccoli.
-CENTER_SHIFT_GRIP, CENTER_SHIFT_TANGENT = 0.25, 0.30
+# presa e lungo la tangente: conserva la corsa anche sui tappi piccoli. Sopra
+# i 50 mm serve una legge diversa, altrimenti la corsa si dimezza a 90 mm.
+CENTER_SHIFT_SMALL = (0.25, 0.30)
+CENTER_SHIFT_LARGE = (0.40, 0.10)
 
-CAP_DIAMETERS_MM = np.arange(20.0, 70.1, 5.0)
-OPENINGS_MM = np.array([-6.0, -3.0, 0.0, 5.0, 10.0, 20.0, 30.0])
+CAP_DIAMETERS_MM = np.arange(20.0, 100.1, 5.0)
+# Sotto -6 mm non e' piu' forza di presa: sono le righe che servono a un dito
+# per raggiungere un tappo fuori centro mentre l'altro si ferma prima.
+OPENINGS_MM = np.array([-24.0, -18.0, -12.0, -6.0, -3.0, 0.0, 5.0, 10.0, 20.0, 30.0])
+# I polpastrelli non si avvicinano fra loro piu' di cosi', neanche a vuoto.
+MIN_PAD_GAP_M = 0.010
 INDEX_OPENING_MAX_MM = 8.0
 TWIST_STEPS = 11
 # Un angolo e' valido se a contatto l'errore di posizione resta sotto
@@ -74,8 +80,8 @@ MIN_PAD_FACING = 0.45
 MAX_PAD_PENETRATION_MM = 1.5
 MIN_OPEN_CLEARANCE_MM = 5.0
 MIN_HAND_CLEARANCE_MM = 2.0
-# Solo per la verifica sulle mesh: altezza del tappo, corpo della bottiglia e
-# flessione delle altre dita (il default other_fingers_max_rad del retargeter).
+# Solo per la verifica sulle mesh: altezza del tappo, corpo della bottiglia
+# (largo almeno quanto il tappo) e flessione delle altre dita (il default other_fingers_max_rad del retargeter).
 CAP_HEIGHT_M = 0.016
 BOTTLE_RADIUS_M, BOTTLE_LENGTH_M, BOTTLE_START_M = 0.040, 0.120, 0.038
 OTHER_FINGERS_RAD = 0.6
@@ -116,10 +122,10 @@ def main() -> None:
 
     def solve(cap_m, opening_m, twist_deg, start):
         """Giunti, errore di posizione [mm] e peggior orientamento dei polpastrelli."""
-        center = CAP_CENTER_50MM + (0.050 - cap_m) * (
-            CENTER_SHIFT_GRIP * grip + CENTER_SHIFT_TANGENT * tangent
-        )
+        shift_grip, shift_tangent = CENTER_SHIFT_SMALL if cap_m <= 0.050 else CENTER_SHIFT_LARGE
+        center = CAP_CENTER_50MM + (0.050 - cap_m) * (shift_grip * grip + shift_tangent * tangent)
         u = Rotation.from_rotvec(axis * np.radians(twist_deg)).as_matrix() @ grip
+        opening_m = max(opening_m, MIN_PAD_GAP_M - cap_m)
         index_opening_m = min(opening_m / 2.0, INDEX_OPENING_MAX_MM * 1e-3)
         thumb_target = center - (cap_m / 2.0 + THUMB_RADIUS + opening_m - index_opening_m) * u
         index_target = center + (cap_m / 2.0 + INDEX_RADIUS + index_opening_m) * u
@@ -162,7 +168,7 @@ def main() -> None:
         pin.updateGeometryPlacements(model, data, geometry, geometry_data)
         cap = fcl.Cylinder(cap_m / 2.0, CAP_HEIGHT_M), fcl.Transform3s(cap_rotation, center)
         bottle = (
-            fcl.Cylinder(BOTTLE_RADIUS_M, BOTTLE_LENGTH_M),
+            fcl.Cylinder(max(BOTTLE_RADIUS_M, cap_m / 2.0), BOTTLE_LENGTH_M),
             fcl.Transform3s(cap_rotation, center + axis * (BOTTLE_START_M + BOTTLE_LENGTH_M / 2.0)),
         )
         tip_mm, hand_mm, bottle_mm = np.inf, np.inf, np.inf
