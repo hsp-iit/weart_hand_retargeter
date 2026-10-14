@@ -2,9 +2,10 @@
 """WEART -> XHand: presa diretta e colpi automatici di svitamento del tappo.
 
 Variante di weart_xhand_cap_direct_twist_retargeter.py con gli estremi di
-adduzione invertiti. Durante l'avvicinamento pollice e indice sono a +10 e
--10 gradi. Al contatto congela la closure, porta pollice/indice a 100/+10
-gradi, apre appena, torna a +10/-10 gradi, richiude e ripete.
+adduzione invertiti. Durante l'avvicinamento il pollice e' a 30 gradi e
+l'indice a -10 gradi. Quando la distanza stimata raggiunge il diametro del
+tappo congela la flessione e aspetta una variazione dell'adduzione WEART del
+pollice prima di ogni colpo verso 100/+9 gradi.
 """
 
 from __future__ import annotations
@@ -53,7 +54,9 @@ class WeartXHandCapDirectUntwistNode(WeartXHandDirectRetargetingNode):
             f"thumb {np.degrees(self.config.thumb_inner_rad):.0f}->"
             f"{np.degrees(self.config.thumb_twist_rad):.0f} deg, index "
             f"{np.degrees(self.config.index_outer_rad):.0f}->"
-            f"{np.degrees(self.config.index_twist_rad):.0f} deg."
+            f"{np.degrees(self.config.index_twist_rad):.0f} deg; trigger adduction "
+            f"|delta| >= {self.config.stroke_trigger_adduction_delta:.2f} "
+            f"dopo {self.config.stroke_trigger_stable_s:.2f} s di closure stabile."
         )
 
     def target_from_samples(self) -> np.ndarray:
@@ -65,7 +68,8 @@ class WeartXHandCapDirectUntwistNode(WeartXHandDirectRetargetingNode):
         distance_mm = self.distance_model.distance_mm(approach)
         target = self.cycle.target(
             direct, distance_mm, self.samples["thumb"].closure,
-            self.samples["index"].closure, self.now_s(),
+            self.samples["index"].closure,
+            self.samples["thumb"].adduction, self.now_s(),
         )
         distance = Float64()
         distance.data = distance_mm

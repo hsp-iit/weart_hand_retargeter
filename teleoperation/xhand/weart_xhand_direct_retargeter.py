@@ -325,7 +325,7 @@ class WeartXHandDirectRetargetingNode(Node):
         self.declare_parameter("max_sample_age_s", 0.30)
         self.declare_parameter("publish_xhand_tactile", True)
         self.declare_parameter("tactile_rate_hz", 20.0)
-        self.declare_parameter("tactile_full_scale_n", 8.0)
+        self.declare_parameter("tactile_full_scale_n", 20.0)
         self.declare_parameter("tactile_deadband_n", 0.0)
         self.declare_parameter("enable_voice_tactile_reset", True)
         self.declare_parameter("voice_tactile_reset_topic", "/speech/recognized")

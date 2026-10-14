@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """WEART -> XHand: pinch di precisione pollice-indice lungo una traiettoria calcolata.
 
-Le closure WEART non comandano i singoli giunti: insieme danno un solo
-valore, il livello di pinch, che sceglie l'apertura fra i polpastrelli XHand.
+Con la mano aperta si usa la posa del retargeter diretto. Chiudendo pollice
+e indice si passa gradualmente alla posa di pinch. Le loro closure danno un
+solo livello di pinch, che sceglie l'apertura fra i polpastrelli XHand.
 I sei giunti di pollice e indice (adduzioni comprese) vengono letti da
 xhand_pinch_table.csv, dove a ogni apertura corrisponde una posa in cui i due
 polpastrelli sono affacciati e si chiudono sullo stesso punto. Chiudendo le
 proprie dita l'operatore porta quindi sempre i polpastrelli XHand a toccarsi,
 qualunque sia la differenza cinematica fra la sua mano e la XHand.
 
-L'adduzione WEART del pollice e' ignorata: l'opposizione e' quella della
-tabella. Medio, anulare e mignolo seguono il retargeter diretto, con un limite
-di flessione che li tiene lontani dal pollice. Filtro, limite di velocita',
+Nel pinch completo l'adduzione WEART del pollice e' ignorata: l'opposizione e'
+quella della tabella. Medio, anulare e mignolo seguono il retargeter diretto;
+il loro limite di flessione entra gradualmente insieme alla posa di pinch.
+Filtro, limite di velocita',
 tattile e modalita' LeRobot/replay sono ereditati. Avviare un solo retargeter.
 """
 
@@ -43,10 +45,11 @@ class PinchConfig:
     # Peso del pollice nel livello di pinch; abbassarlo se la sua closure e' rumorosa.
     thumb_weight: float = 0.5
 
-    # Livello 1 = dita dell'operatore a contatto. Fino a open_level la XHand
-    # resta all'apertura massima; a contact_level i polpastrelli XHand si
-    # toccano, cioe' poco prima di quelli dell'operatore; oltre, stringono.
+    # Fino a open_level si usa il retargeter diretto. La posa di pinch diventa
+    # completa a pinch_blend_full_level. A contact_level i polpastrelli XHand
+    # si toccano nel modello; oltre, viene comandata una stretta.
     open_level: float = 0.15
+    pinch_blend_full_level: float = 0.35
     contact_level: float = 0.80
     max_aperture_mm: float = 70.0
     # Compenetrazione comandata a livello 1: determina la forza di presa.
@@ -65,8 +68,8 @@ class PinchConfig:
                 raise ValueError(f"{name} deve essere in [{MIN_CALIBRATION_CLOSURE}, 1]")
         if not 0.0 <= self.thumb_weight <= 1.0:
             raise ValueError("thumb_weight deve essere in [0, 1]")
-        if not 0.0 <= self.open_level < self.contact_level < 1.0:
-            raise ValueError("Serve 0 <= open_level < contact_level < 1")
+        if not 0.0 <= self.open_level < self.pinch_blend_full_level <= self.contact_level < 1.0:
+            raise ValueError("Serve 0 <= open_level < pinch_blend_full_level <= contact_level < 1")
         if self.max_aperture_mm <= 0.0 or self.squeeze_max_mm < 0.0:
             raise ValueError("max_aperture_mm deve essere positivo, squeeze_max_mm non negativo")
         if self.aperture_exponent <= 0.0:
@@ -75,14 +78,28 @@ class PinchConfig:
             raise ValueError(f"other_fingers_max_rad deve essere in [0, {UPPER[6]}]")
 
 
-def pinch_aperture_mm(thumb_closure: float, index_closure: float, cfg: PinchConfig) -> float:
-    """Apertura fra i polpastrelli XHand; negativa quando stringono."""
+def pinch_level(thumb_closure: float, index_closure: float, cfg: PinchConfig) -> float:
+    """Livello di pinch dalle closure WEART normalizzate al contatto."""
     if not np.isfinite([thumb_closure, index_closure]).all():
         raise ValueError("Le closure WEART devono essere finite")
-    level = (
+    return (
         cfg.thumb_weight * thumb_closure / cfg.thumb_contact_closure
         + (1.0 - cfg.thumb_weight) * index_closure / cfg.index_contact_closure
     )
+
+
+def pinch_blend_factor(level: float, cfg: PinchConfig) -> float:
+    """0 = direct, 1 = traiettoria di pinch; transizione senza spigoli."""
+    t = float(np.clip(
+        (level - cfg.open_level) / (cfg.pinch_blend_full_level - cfg.open_level),
+        0.0, 1.0,
+    ))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def pinch_aperture_mm(thumb_closure: float, index_closure: float, cfg: PinchConfig) -> float:
+    """Apertura della posa di pinch; negativa quando stringono."""
+    level = pinch_level(thumb_closure, index_closure, cfg)
     if level <= cfg.contact_level:
         closing = float(np.clip(
             (level - cfg.open_level) / (cfg.contact_level - cfg.open_level), 0.0, 1.0
@@ -111,16 +128,20 @@ def pinch_target(
     *,
     joint_offsets_rad: np.ndarray,
     other_fingers_max_rad: float,
+    blend: float = 1.0,
 ) -> np.ndarray:
-    """Sostituisce q[0:6] con la posa di pinch e limita le altre tre dita."""
-    q = np.asarray(direct_target, dtype=float).copy()
-    if q.shape != (12,) or not np.isfinite(q).all():
+    """Passa dalla posa direct alla posa di pinch secondo blend."""
+    direct = np.asarray(direct_target, dtype=float)
+    if direct.shape != (12,) or not np.isfinite(direct).all():
         raise ValueError("direct_target deve contenere 12 valori finiti")
+    if not np.isfinite(blend) or not 0.0 <= blend <= 1.0:
+        raise ValueError("blend deve essere in [0, 1]")
+    q = direct.copy()
     for joint in range(6):
         q[joint] = np.interp(aperture_mm, table[:, 0], table[:, joint + 1])
     q[:6] += joint_offsets_rad
     q[6:] = np.minimum(q[6:], other_fingers_max_rad)
-    return np.clip(q, LOWER, UPPER)
+    return np.clip(direct + blend * (q - direct), LOWER, UPPER)
 
 
 class WeartXHandPinchNode(WeartXHandDirectRetargetingNode):
@@ -161,6 +182,7 @@ class WeartXHandPinchNode(WeartXHandDirectRetargetingNode):
             )
 
         self.aperture_pub = self.create_publisher(Float64, "/xhand/pinch_aperture_mm", 10)
+        self.blend_pub = self.create_publisher(Float64, "/xhand/pinch_blend", 10)
         # Taratura: l'operatore tiene i propri polpastrelli a contatto e
         # pubblica qui, oppure pronuncia la frase sul topic del riconoscitore.
         self.create_subscription(Empty, "/xhand/pinch_calibrate", self.calibrate_callback, 10)
@@ -176,6 +198,8 @@ class WeartXHandPinchNode(WeartXHandDirectRetargetingNode):
             f"{self.config.thumb_contact_closure:.2f} / indice "
             f"{self.config.index_contact_closure:.2f}; apertura da "
             f"{self.config.max_aperture_mm:.0f} a -{self.config.squeeze_max_mm:.1f} mm. "
+            f"Direct fino a livello {self.config.open_level:.2f}, pinch completo a "
+            f"{self.config.pinch_blend_full_level:.2f}. "
             f"Taratura: /xhand/pinch_calibrate o voce '{self.calibrate_phrase}'."
         )
 
@@ -209,20 +233,29 @@ class WeartXHandPinchNode(WeartXHandDirectRetargetingNode):
         )
 
     def target_from_samples(self) -> np.ndarray:
+        thumb_closure = self.samples["thumb"].closure
+        index_closure = self.samples["index"].closure
+        blend = pinch_blend_factor(
+            pinch_level(thumb_closure, index_closure, self.config), self.config
+        )
         aperture_mm = pinch_aperture_mm(
-            self.samples["thumb"].closure,
-            self.samples["index"].closure,
+            thumb_closure,
+            index_closure,
             self.config,
         )
         aperture_msg = Float64()
         aperture_msg.data = aperture_mm
         self.aperture_pub.publish(aperture_msg)
+        blend_msg = Float64()
+        blend_msg.data = blend
+        self.blend_pub.publish(blend_msg)
         return pinch_target(
             super().target_from_samples(),
             aperture_mm,
             self.table,
             joint_offsets_rad=self.joint_offsets_rad,
             other_fingers_max_rad=self.config.other_fingers_max_rad,
+            blend=blend,
         )
 
 
