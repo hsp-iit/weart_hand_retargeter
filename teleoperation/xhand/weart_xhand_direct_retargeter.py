@@ -57,8 +57,16 @@ def _load_weart_type_support() -> None:
         )
 
 
-_load_weart_type_support()
-from weart_interfaces.msg import WeartFingerState
+try:
+    _load_weart_type_support()
+    from weart_interfaces.msg import WeartFingerState
+    WEART_INTERFACE_ERROR = None
+except Exception as exc:
+    # External sources (e.g. WiLoR) do not need the custom WEART messages.
+    # Keep the hardware bridge usable when only standard ROS message types are
+    # present, but retain a clear error for the normal WEART-driven modes.
+    WeartFingerState = None
+    WEART_INTERFACE_ERROR = exc
 
 try:
     from xhand_controller import xhand_control
@@ -335,6 +343,7 @@ class WeartXHandDirectRetargetingNode(Node):
         self.declare_parameter("lerobot_control_mode", True)
         self.declare_parameter("replay_mode", False)
         self.declare_parameter("replay_joint_topic", "/xhand/replay_joint_positions")
+        self.declare_parameter("external_only_mode", False)
 
         self.closure_scale = float(self.get_parameter("closure_scale").value)
         self.closure_exponent = float(self.get_parameter("closure_exponent").value)
@@ -351,9 +360,17 @@ class WeartXHandDirectRetargetingNode(Node):
         ).strip().lower()
         self.lerobot_control_mode = bool(self.get_parameter("lerobot_control_mode").value)
         self.replay_mode = bool(self.get_parameter("replay_mode").value)
+        self.external_only_mode = bool(self.get_parameter("external_only_mode").value)
         self.replay_joint_topic = str(self.get_parameter("replay_joint_topic").value)
         if self.lerobot_control_mode and self.replay_mode:
             raise ValueError("lerobot_control_mode and replay_mode are mutually exclusive")
+        if self.external_only_mode and not (self.lerobot_control_mode or self.replay_mode):
+            raise ValueError("external_only_mode requires lerobot_control_mode or replay_mode")
+        if not self.external_only_mode and WeartFingerState is None:
+            raise RuntimeError(
+                "weart_interfaces is unavailable. Source this workspace before using "
+                "WEART input, or use external_only_mode:=true for an external target source."
+            ) from WEART_INTERFACE_ERROR
 
         self.samples: Dict[str, WeartSample] = {}
         self.last_rx_time: Dict[str, float] = {}
@@ -383,13 +400,14 @@ class WeartXHandDirectRetargetingNode(Node):
             self.current_q = np.clip(measured_q, LOWER, UPPER)
             self.weart_target_q = self.current_q.copy()
 
-        for finger in ("thumb", "index", "middle"):
-            self.create_subscription(
-                WeartFingerState,
-                f"/weart/{finger}/state",
-                lambda msg, finger_name=finger: self.weart_callback(finger_name, msg),
-                20,
-            )
+        if not self.external_only_mode:
+            for finger in ("thumb", "index", "middle"):
+                self.create_subscription(
+                    WeartFingerState,
+                    f"/weart/{finger}/state",
+                    lambda msg, finger_name=finger: self.weart_callback(finger_name, msg),
+                    20,
+                )
         if self.replay_mode or self.lerobot_control_mode:
             self.create_subscription(
                 Float64MultiArray,
@@ -456,6 +474,11 @@ class WeartXHandDirectRetargetingNode(Node):
             self.get_logger().warning(
                 "XHAND LEROBOT CONTROL MODE: WEART publishes proposed targets on "
                 f"/xhand/weart_joint_positions; hardware moves only from {self.replay_joint_topic}."
+            )
+        if self.external_only_mode:
+            self.get_logger().warning(
+                f"XHAND EXTERNAL-ONLY MODE: commanding only {self.replay_joint_topic}; "
+                "WEART subscriptions are disabled."
             )
 
     def start_keyboard_listener(self) -> None:
@@ -652,7 +675,8 @@ class WeartXHandDirectRetargetingNode(Node):
                     self.get_logger().error(f"Failed to reset XHAND tactile sensors via SDK: {exc}")
 
         if self.lerobot_control_mode:
-            self.publish_weart_target()
+            if not self.external_only_mode:
+                self.publish_weart_target()
             self.execute_external_target()
             return
 

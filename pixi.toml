@@ -5,6 +5,9 @@ platforms = ["linux-64"]
 version = "0.1.0"
 
 [tasks]
+wilor-xhand = "python teleoperation/xhand/wilor_xhand_retargeter.py"
+wilor-xhand-ik = "python teleoperation/xhand/wilor_xhand_ik_retargeter.py"
+wilor-gesture-check = "python teleoperation/xhand/wilor_gesture_check.py"
 
 [dependencies]
 ros-jazzy-desktop = ">=0.11.0,<0.12"

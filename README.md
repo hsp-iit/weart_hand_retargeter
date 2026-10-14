@@ -65,7 +65,118 @@ The `teleoperation/` directory holds standalone experimentation scripts used
 during development (synergy mappings, retargeters, viewers). They are not part
 of the `weart_combined_controller` package build.
 
-### XHand retargeting profiles
+### WiLoR 21-joint → XHand 12-joint bridge
+
+`teleoperation/xhand/wilor_xhand_retargeter.py` maps the 21 MANO joints from
+WiLoR to the XHand order: thumb abduction/MCP/IP, index abduction/MCP/PIP+DIP,
+then MCP/PIP+DIP for middle, ring and pinky. It subscribes to a flattened
+`Float64MultiArray` of 63 values on `/wilor/right_hand/keypoints_3d`, or JSON
+UDP packets from the WiLoR RealSense demo on `127.0.0.1:5005`, and publishes
+the safe proposal on `/xhand/wilor_joint_positions`:
+
+```bash
+pixi run wilor-xhand
+```
+
+The same bridge relays WiLoR's unmodified 21×3 MANO keypoints (63 floats) to
+`/wilor/right_hand/keypoints_3d`, so they can be inspected with:
+
+```bash
+ros2 topic echo /wilor/right_hand/keypoints_3d
+```
+
+### Full-geometry IK alternative
+
+`wilor-xhand-ik` is an alternative to `wilor-xhand`, not an additional node.
+It loads `xhand_right.urdf` with Pinocchio and solves a bounded inverse
+kinematics problem every frame. The objective matches XHand PIP/DIP/tip
+landmarks to WiLoR's corresponding landmarks, after rigid palm alignment. It
+therefore does not rely on the former per-joint angle heuristics.
+
+Stop `wilor-xhand`, then start this instead:
+
+```bash
+pixi run wilor-xhand-ik
+```
+
+It publishes the target to `/xhand/wilor_ik_joint_positions` and the landmark
+fit RMSE (metres) to `/xhand/wilor_ik_rmse_m`. Use it in the hardware bridge
+by replacing the replay topic only after dry-run inspection:
+
+```bash
+-p replay_joint_topic:=/xhand/wilor_ik_joint_positions
+```
+
+The IK is validated against XHand forward kinematics. It is still essential to
+validate `open`, `closed`, and `pinch` with the gesture checker before hardware
+motion: WiLoR's monocular hand geometry and the user's hand dimensions differ
+from the robot's geometry.
+
+#### Gesture-consistency check
+
+With WiLoR and `wilor-xhand` running, hold each pose still for three seconds.
+The command records the median of all received frames, its geometric features,
+and the corresponding 12-DOF XHand target. It never commands EtherCAT.
+
+```bash
+pixi run wilor-gesture-check -- capture --label open   --output /tmp/wilor-open.json
+pixi run wilor-gesture-check -- capture --label closed --output /tmp/wilor-closed.json
+pixi run wilor-gesture-check -- capture --label pinch  --output /tmp/wilor-pinch.json
+pixi run wilor-gesture-check -- compare /tmp/wilor-open.json /tmp/wilor-closed.json /tmp/wilor-pinch.json
+```
+
+Coherent captures have lower **distal** finger flexions for `open`, higher
+distal flexions for `closed`, and a lower
+`thumb_index_tip_distance_over_palm` for `pinch`. The distance is normalized
+by palm width, so it remains meaningful when the hand is nearer or farther
+from the camera. MANO has no metacarpal landmark, so its wrist–MCP–PIP angle is
+recorded only as a pose proxy, not as a true MCP flexion.
+
+It does not connect to EtherCAT. To command hardware, run the existing direct
+driver as the sole EtherCAT owner in `lerobot_control_mode`, with
+`replay_joint_topic:=/xhand/wilor_joint_positions`.
+
+Run the complete pipeline in three terminals. First, start the bridge:
+
+```bash
+cd ~/users/mfincato/weart_hand_retargeter
+pixi run wilor-xhand
+```
+
+Then start WiLoR (it detects the right hand and sends its 21 3-D MANO joints):
+
+```bash
+cd ~/users/mfincato/WiLoR
+pixi run realsense -- --fast
+```
+
+Finally start the XHand driver in dry-run. This is the only process allowed to
+open EtherCAT; it consumes the retargeted 12-joint target topic.
+
+```bash
+cd ~/users/mfincato/weart_hand_retargeter
+pixi run python teleoperation/xhand/weart_xhand_direct_retargeter.py --ros-args \
+  -p enable_hardware:=false \
+  -p lerobot_control_mode:=true \
+  -p external_only_mode:=true \
+  -p replay_joint_topic:=/xhand/wilor_joint_positions \
+  -p max_speed_rad_s:=0.20
+```
+
+Inspect the output before enabling motion:
+
+```bash
+ros2 topic echo /xhand/wilor_joint_positions
+```
+
+Only after an operator has verified the robot is clear and the dry-run targets
+are sensible, relaunch that last command with `enable_hardware:=true`. Keep the
+initial `max_speed_rad_s:=0.20` limit and do not start any other XHand driver.
+
+The joint target order is: thumb abduction, thumb MCP, thumb IP, index
+abduction, index MCP, index PIP+DIP, middle MCP/PIP+DIP, ring MCP/PIP+DIP,
+pinky MCP/PIP+DIP. The mapper applies limits: thumb abduction 0–105°, index
+abduction −10–10°, all remaining axes 0–90°.
 
 Start the WEART controller once, then run **one** XHand retargeter. The scripts
 subscribe to typed `/weart/{thumb,index,middle}/state` topics and publish the same XHand topics;
