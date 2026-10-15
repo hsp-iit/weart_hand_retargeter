@@ -99,6 +99,13 @@ Stop `wilor-xhand`, then start this instead:
 pixi run wilor-xhand-ik
 ```
 
+The URDF is discovered in a sibling `ergocub2-design-hand` checkout or under
+`/usr/local/robot/ergocub2-design-hand`. For a different location, set
+`XHAND_URDF=/absolute/path/to/xhand_right.urdf` or pass
+`--ros-args -p urdf_path:=/absolute/path/to/xhand_right.urdf`.
+The Pixi activation script selects this workspace's Python and ROS libraries,
+including when RoboStack setup files retain a prefix from a relocated environment.
+
 It publishes the target to `/xhand/wilor_ik_joint_positions` and the landmark
 fit RMSE (metres) to `/xhand/wilor_ik_rmse_m`. Use it in the hardware bridge
 by replacing the replay topic only after dry-run inspection:

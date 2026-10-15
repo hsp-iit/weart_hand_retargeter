@@ -4,6 +4,9 @@ name = "weart_haptic_controller"
 platforms = ["linux-64"]
 version = "0.1.0"
 
+[activation]
+scripts = ["scripts/activate_local_ros.sh"]
+
 [tasks]
 wilor-xhand = "python teleoperation/xhand/wilor_xhand_retargeter.py"
 wilor-xhand-ik = "python teleoperation/xhand/wilor_xhand_ik_retargeter.py"

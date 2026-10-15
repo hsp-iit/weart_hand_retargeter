@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import socket
 
@@ -19,7 +20,21 @@ import pinocchio as pin
 from scipy.optimize import least_squares
 
 
-DEFAULT_URDF = "/home/panda-admin/users/lgori/ergocub2-design-hand/robotera/xhand1/urdf/Xhand-urdf/xhand_right/urdf/xhand_right.urdf"
+def default_urdf_path() -> str:
+    """Locate the robot model without requiring the original developer's home."""
+    if os.environ.get("XHAND_URDF"):
+        return str(Path(os.environ["XHAND_URDF"]).expanduser())
+    relative = Path("robotera/xhand1/urdf/Xhand-urdf/xhand_right/urdf/xhand_right.urdf")
+    workspace = Path(__file__).resolve().parents[2]
+    candidates = [
+        workspace.parent / "ergocub2-design-hand" / relative,
+        Path("/usr/local/robot/ergocub2-design-hand") / relative,
+        Path("/home/panda-admin/users/lgori/ergocub2-design-hand") / relative,
+    ]
+    return str(next((path for path in candidates if path.is_file()), candidates[0]))
+
+
+DEFAULT_URDF = default_urdf_path()
 JOINT_NAMES = (
     "thumb_abduction", "thumb_mcp", "thumb_ip", "index_abduction",
     "index_mcp", "index_pip_dip", "middle_mcp", "middle_pip_dip",
@@ -75,7 +90,10 @@ class XHandIK:
     ):
         path = Path(urdf_path)
         if not path.is_file():
-            raise FileNotFoundError(f"XHand URDF not found: {path}")
+            raise FileNotFoundError(
+                f"XHand URDF not found: {path}. Set XHAND_URDF or pass "
+                "--ros-args -p urdf_path:=/path/to/xhand_right.urdf"
+            )
         self.model = pin.buildModelFromUrdf(str(path))
         if self.model.nq != 12:
             raise ValueError(f"Expected 12 XHand DoF in URDF, got {self.model.nq}")
