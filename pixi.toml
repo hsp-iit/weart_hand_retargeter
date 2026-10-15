@@ -8,6 +8,7 @@ version = "0.1.0"
 wilor-xhand = "python teleoperation/xhand/wilor_xhand_retargeter.py"
 wilor-xhand-ik = "python teleoperation/xhand/wilor_xhand_ik_retargeter.py"
 wilor-gesture-check = "python teleoperation/xhand/wilor_gesture_check.py"
+wilor-xhand-dex = "python teleoperation/xhand/wilor_xhand_dex_retargeter.py"
 
 [dependencies]
 ros-jazzy-desktop = ">=0.11.0,<0.12"
@@ -19,7 +20,18 @@ colcon-common-extensions = ">=0.3.0,<0.4"
 ninja = ">=1.13.2,<2"
 make = ">=4.4.1,<5"
 pkg-config = ">=0.29.2,<0.30"
+# dex-retargeting runtime dependencies (wilor-xhand-dex)
+pytorch = ">=2.10.0,<3"
+nlopt = ">=2.11.0,<3"
+anytree = ">=2.13.0,<3"
+pytransform3d = ">=3.17.0,<4"
 
 [pypi-dependencies]
 weartsdk = ">=2.0.3, <3"
 vosk = ">=0.3.45, <0.4"
+dex-retargeting = ">=0.5.0, <0.6"
+
+# dex-retargeting requires the PyPI Pinocchio wheel (pin), which would install a second Pinocchio (plus its own boost
+# and urdfdom) next to the conda one above. The never-true marker drops it, so dex-retargeting uses conda pinocchio.
+[pypi-options.dependency-overrides]
+pin = { version = ">=3.3.1", env-markers = "sys_platform == 'never'" }

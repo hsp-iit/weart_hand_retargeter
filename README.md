@@ -112,6 +112,58 @@ validate `open`, `closed`, and `pinch` with the gesture checker before hardware
 motion: WiLoR's monocular hand geometry and the user's hand dimensions differ
 from the robot's geometry.
 
+### dex-retargeting alternative
+
+`wilor-xhand-dex` is a third alternative to `wilor-xhand` and `wilor-xhand-ik`,
+not an additional node: all three bind the same UDP port. It uses
+[dex-retargeting](https://github.com/dexsuite/dex-retargeting) (the AnyTeleop
+optimizer) with `teleoperation/xhand/xhand_right/xhand_right.urdf` and
+`teleoperation/xhand/xhand_right/dex_retargeting_xhand_right.yml`. After
+removing the wrist position and orientation, it matches three kinds of vectors:
+
+- each finger's base → tip vector, rescaled per finger so the robot finger
+  curls by the same fraction as the human finger;
+- the wrist → thumb tip vector;
+- the thumb tip → index and middle tip vectors, which close pinches.
+
+This makes the result independent of the operator's hand size. The solve takes
+about 2–4 ms per frame on CPU.
+
+Stop `wilor-xhand`, then start this instead:
+
+```bash
+pixi run wilor-xhand-dex
+```
+
+It reads the same WiLoR UDP packets and relays them to
+`/wilor/right_hand/keypoints_3d`, so `wilor-gesture-check` captures keep
+working. The 12-DOF target recorded by the checker still comes from the
+`wilor-xhand` mapping. With `-p udp_port:=0` the node reads that topic
+instead of UDP. It publishes the target, in XHand SDK order and capped at
+90 degrees of flexion like the other bridges, to
+`/xhand/wilor_dex_joint_positions`. Use it in the hardware bridge, after
+dry-run inspection, with:
+
+```bash
+-p replay_joint_topic:=/xhand/wilor_dex_joint_positions
+```
+
+Other parameters: `config_path`, `output_topic`, and `reset_after_s` (0.5).
+When the hand is lost for longer than `reset_after_s`, the solver restarts
+from scratch. While WiLoR sends nothing, nothing is published, and the driver
+holds its last target.
+
+The dependencies (`pytorch`, `nlopt`, `anytree`, `pytransform3d` from
+conda-forge; `dex-retargeting` from PyPI) are in `pixi.toml`. A
+`dependency-overrides` entry keeps out PyPI's `pin` wheel, so dex-retargeting
+uses the conda `pinocchio` instead of installing a second copy.
+
+The pixi `python` has `cap_net_raw,cap_net_admin` for EtherCAT, so the dynamic
+loader runs in secure mode and ignores `LD_LIBRARY_PATH`.
+`xhand_dex_retargeting.py` therefore preloads the conda MKL libraries before
+importing torch. Without that preload, `import torch` fails with
+`libmkl_intel_lp64.so.2: cannot open shared object file`.
+
 #### Gesture-consistency check
 
 With WiLoR and `wilor-xhand` running, hold each pose still for three seconds.
