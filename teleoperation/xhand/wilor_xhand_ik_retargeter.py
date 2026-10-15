@@ -41,6 +41,15 @@ FEATURE_FRAMES = (
 )
 # WiLoR points corresponding to PIP, DIP and tip; thumb starts one landmark earlier.
 FEATURE_KEYPOINTS = np.array([2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19, 20])
+# Each FEATURE_KEYPOINTS triplet is PIP, DIP, tip. The corresponding MANO
+# MCP/CMC is used to lengthen the digit without changing its observed bend.
+FEATURE_GROUPS = (
+    (slice(0, 3), 1),   # thumb: CMC -> MCP/IP/tip
+    (slice(3, 6), 5),   # index: MCP -> PIP/DIP/tip
+    (slice(6, 9), 9),   # middle
+    (slice(9, 12), 13), # ring
+    (slice(12, 15), 17), # little
+)
 
 
 def procrustes_rotation(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -56,7 +65,14 @@ def procrustes_rotation(source: np.ndarray, target: np.ndarray) -> tuple[np.ndar
 
 
 class XHandIK:
-    def __init__(self, urdf_path: str, *, regularization: float = 0.015, max_nfev: int = 25):
+    def __init__(
+        self,
+        urdf_path: str,
+        *,
+        regularization: float = 0.015,
+        max_nfev: int = 25,
+        finger_extension_m: float = 0.0,
+    ):
         path = Path(urdf_path)
         if not path.is_file():
             raise FileNotFoundError(f"XHand URDF not found: {path}")
@@ -69,8 +85,32 @@ class XHandIK:
             raise ValueError("Required fingertip frame absent from XHand URDF")
         self.regularization = float(regularization)
         self.max_nfev = int(max_nfev)
+        self.finger_extension_m = float(finger_extension_m)
         self.previous = np.zeros(12)
         self.robot_scale = self._robot_palm_width()
+
+    def _extend_finger_targets(
+        self, target: np.ndarray, palm_relative_points: np.ndarray
+    ) -> np.ndarray:
+        """Lengthen every WiLoR digit by finger_extension_m at its tip.
+
+        The intermediate landmarks are scaled about their MCP/CMC. Therefore
+        the digit's measured curvature is preserved, while a 0.02 m setting
+        makes the fitted tip target 2 cm farther from the palm.
+        """
+        if abs(self.finger_extension_m) < 1e-9:
+            return target
+
+        extended = target.copy()
+        for feature_slice, base_keypoint in FEATURE_GROUPS:
+            base = palm_relative_points[base_keypoint]
+            feature_points = target[feature_slice]
+            tip_length = float(np.linalg.norm(feature_points[-1] - base))
+            if tip_length < 1e-6:
+                continue
+            extension_scale = 1.0 + self.finger_extension_m / tip_length
+            extended[feature_slice] = base + extension_scale * (feature_points - base)
+        return extended
 
     def _forward_points(self, xhand_q: np.ndarray) -> np.ndarray:
         pin_q = np.asarray(xhand_q, dtype=float)[PIN_FROM_XHAND]
@@ -96,7 +136,10 @@ class XHandIK:
         if palm_width < 1e-5:
             raise ValueError("degenerate WiLoR palm")
         # Preserve relative hand shape but scale it to the robot palm width.
-        target = (points[FEATURE_KEYPOINTS] - points[0]) * (self.robot_scale / palm_width)
+        palm_relative_points = (points - points[0]) * (self.robot_scale / palm_width)
+        target = self._extend_finger_targets(
+            palm_relative_points[FEATURE_KEYPOINTS], palm_relative_points
+        )
         previous = self.previous.copy()
 
         def residual(q: np.ndarray) -> np.ndarray:
@@ -135,10 +178,14 @@ def main() -> None:
             self.declare_parameter("low_pass_alpha", 0.35)
             self.declare_parameter("regularization", 0.015)
             self.declare_parameter("max_nfev", 25)
+            self.declare_parameter("finger_extension_m", 0.02)
             self.ik = XHandIK(
                 str(self.get_parameter("urdf_path").value),
                 regularization=float(self.get_parameter("regularization").value),
                 max_nfev=int(self.get_parameter("max_nfev").value),
+                finger_extension_m=float(
+                    self.get_parameter("finger_extension_m").value
+                ),
             )
             self.q = np.zeros(12)
             self.alpha = float(self.get_parameter("low_pass_alpha").value)
@@ -150,7 +197,11 @@ def main() -> None:
             self.udp_socket.bind(("127.0.0.1", int(self.get_parameter("udp_port").value)))
             self.udp_socket.setblocking(False)
             self.create_timer(0.005, self.udp_callback)
-            self.get_logger().info("WiLoR -> XHand IK ready; no EtherCAT output.")
+            extension_cm = 100.0 * self.ik.finger_extension_m
+            self.get_logger().info(
+                "WiLoR -> XHand IK ready; no EtherCAT output. "
+                f"Finger extension: {extension_cm:.1f} cm."
+            )
 
         def callback(self, message: Float64MultiArray) -> None:
             self.process(np.asarray(message.data, dtype=float))
