@@ -6,22 +6,32 @@ retargeting:
   # Target refers to the retargeting target, which is the robot hand.
   # Vectors 0-4: finger base -> fingertip, drive the curl of each finger.
   # Vector 5: wrist -> thumb tip, places the thumb relative to the palm.
-  # Vectors 6-7: thumb tip -> index / middle tip, close pinch grasps. Thumb -> ring / pinky are left out: on an open
-  # human hand they ask for a finger spread XHand cannot do (no abduction), and they curl ring and pinky instead.
+  # Vectors 6-10: proximal phalanx of each finger (base -> next joint). Base -> tip alone barely changes when XHand
+  # bends its distal joint, so the solver would put knuckle bends into the distal joint; these fix the knuckle angle.
+  # Vectors 11-14: thumb tip -> index / middle / ring / pinky tip, close pinch grasps. XHandRetargeter only activates
+  # the one whose human fingertip is closest to the thumb tip, and only when it is close (pinch_near / pinch_far):
+  # always on, they would curl the fingers of an open hand.
   target_origin_link_names: [ "right_hand_thumb_rota_link1", "right_hand_index_rota_link1", "right_hand_mid_link1",
                               "right_hand_ring_link1", "right_hand_pinky_link1",
                               "right_hand_link",
-                              "right_hand_thumb_rota_tip", "right_hand_thumb_rota_tip" ]
+                              "right_hand_thumb_rota_link1", "right_hand_index_rota_link1", "right_hand_mid_link1",
+                              "right_hand_ring_link1", "right_hand_pinky_link1",
+                              "right_hand_thumb_rota_tip", "right_hand_thumb_rota_tip", "right_hand_thumb_rota_tip",
+                              "right_hand_thumb_rota_tip" ]
   target_task_link_names: [ "right_hand_thumb_rota_tip", "right_hand_index_rota_tip", "right_hand_mid_tip",
                             "right_hand_ring_tip", "right_hand_pinky_tip",
                             "right_hand_thumb_rota_tip",
-                            "right_hand_index_rota_tip", "right_hand_mid_tip" ]
-  # XHandRetargeter rescales the human vectors itself (per finger and per frame), see xhand_retargeter.py
+                            "right_hand_thumb_rota_link2", "right_hand_index_rota_link2", "right_hand_mid_link2",
+                            "right_hand_ring_link2", "right_hand_pinky_link2",
+                            "right_hand_index_rota_tip", "right_hand_mid_tip", "right_hand_ring_tip",
+                            "right_hand_pinky_tip" ]
+  # XHandRetargeter rescales the human vectors itself (per finger and per frame), see xhand_dex_retargeting.py
   scaling_factor: 1.0
 
   # Source refers to the retargeting input, which usually corresponds to the human hand
   # The joint indices of human hand joint which corresponds to each link in the target_link_names
-  target_link_human_indices: [ [ 2, 5, 9, 13, 17, 0, 4, 4 ], [ 4, 8, 12, 16, 20, 4, 8, 12 ] ]
+  target_link_human_indices: [ [ 2, 5, 9, 13, 17, 0, 2, 5, 9, 13, 17, 4, 4, 4, 4 ],
+                               [ 4, 8, 12, 16, 20, 4, 3, 6, 10, 14, 18, 8, 12, 16, 20 ] ]
 
   # A smaller alpha means stronger filtering, i.e. more smooth but also larger latency
   low_pass_alpha: 0.2
