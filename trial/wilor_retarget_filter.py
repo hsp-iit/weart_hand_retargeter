@@ -116,13 +116,36 @@ class RetargetOutput:
 class WiLoRRetargetFilter:
     def __init__(self, T_base_ee0, R_map=None, position_scale=1.0,
                  max_wrist_speed=1.5, orientation_cutoff_hz=1.5,
-                 kalman_acceleration_std=0.6, kalman_measurement_std=0.012):
+                 kalman_acceleration_std=0.6, kalman_measurement_std=0.012,
+                 position_deadband_m=0.005, adaptive_deadband_max_m=0.020,
+                 adaptive_omega_start_deg_s=20.0, adaptive_omega_full_deg_s=100.0,
+                 calibration_seconds=7.0):
         self.T0 = np.asarray(T_base_ee0, dtype=float).reshape(4,4).copy()
         if not np.allclose(self.T0[:3,:3].T @ self.T0[:3,:3], np.eye(3), atol=1e-3):
             raise ValueError('T_base_ee0 must contain a proper rotation matrix')
         self.R_map = np.eye(3) if R_map is None else np.asarray(R_map, dtype=float).reshape(3,3)
         self.scale = np.broadcast_to(np.asarray(position_scale, float), (3,)).copy()
         self.max_wrist_speed = max_wrist_speed
+        self.position_deadband_m = float(position_deadband_m)
+        if self.position_deadband_m < 0:
+            raise ValueError("position_deadband_m must be >= 0")
+        self.adaptive_deadband_max_m = float(adaptive_deadband_max_m)
+        self.omega_start = float(adaptive_omega_start_deg_s)
+        self.omega_full = float(adaptive_omega_full_deg_s)
+        self.calibration_seconds = float(calibration_seconds)
+        if not (0 <= self.position_deadband_m <= self.adaptive_deadband_max_m
+                and 0 <= self.omega_start < self.omega_full
+                and self.calibration_seconds > 0):
+            raise ValueError("Invalid calibration/adaptive deadband settings")
+        self.calibration_start = None
+        self.calib_wrist = []
+        self.calib_rot = []
+        self.calibrated = False
+        self.calibration_status = "Waiting for one open, stable right hand"
+        self.translation_anchor = None
+        self.translation_output = np.zeros(3)
+        self.angular_speed_deg_s = 0.0
+        self.deadband_effective_m = self.position_deadband_m
         self.orientation_cutoff = orientation_cutoff_hz
         self.kalman_acceleration_std = kalman_acceleration_std
         self.kalman_measurement_std = kalman_measurement_std
@@ -135,6 +158,20 @@ class WiLoRRetargetFilter:
         self.R_hand0 = None
         self.R_filtered = None
         self.last_good = None
+        self.fault_latched = False
+
+    def pause_after_ready(self, reason):
+        """Latch a safe pause; never change calibration or emit a valid command."""
+        self.fault_latched = True
+        self.calibration_status = "PAUSED: " + reason + "; restart for recalibration"
+        if self.last_good is None:
+            return None
+        last = self.last_good
+        return RetargetOutput(last.ee_target.copy(), last.fingertips_palm.copy(),
+                              last.fingertips_normalized.copy(),
+                              last.wrist_camera_filtered.copy(),
+                              last.palm_rotation_filtered.copy(), False,
+                              self.calibration_status)
 
     def reset(self):
         # Preserve the selected tuning after a short tracking interruption.
@@ -143,8 +180,18 @@ class WiLoRRetargetFilter:
         self.tips_filter = OneEuro()
         self.t_prev = self.raw_wrist_prev = self.p0 = None
         self.R_hand0 = self.R_filtered = self.last_good = None
+        self.calibration_start = None
+        self.calib_wrist = []
+        self.calib_rot = []
+        self.calibrated = False
+        self.fault_latched = False
+        self.calibration_status = "Tracking interrupted: calibration restart"
+        self.translation_anchor = None
+        self.translation_output = np.zeros(3)
+        self.angular_speed_deg_s = 0.0
+        self.deadband_effective_m = self.position_deadband_m
 
-    def update(self, landmarks_3d, wrist_camera_xyz, timestamp):
+    def update(self, landmarks_3d, wrist_camera_xyz, timestamp, calibration_eligible=True):
         """Return None before first valid sample; then invalid samples are held.
 
         Invalid samples return last pose/tips with valid=False: caller MUST NOT
@@ -156,10 +203,14 @@ class WiLoRRetargetFilter:
             t = float(timestamp)
             if not (np.all(np.isfinite(P)) and np.all(np.isfinite(wrist)) and np.isfinite(t)):
                 raise ValueError('Non-finite measurement')
+            if self.fault_latched:
+                return self.pause_after_ready("tracking fault latched")
             if self.t_prev is not None and t <= self.t_prev:
                 raise ValueError('Non-monotonic timestamps')
             dt = (t - self.t_prev) if self.t_prev is not None else 1/30
             if dt > 0.5 and self.t_prev is not None:
+                if self.calibrated:
+                    return self.pause_after_ready("frame gap > 0.5 s")
                 # A slow first inference or a temporary detector loss must not
                 # poison every later frame with the old timestamp.  Hold the
                 # previous target for this frame, then initialize safely from
@@ -178,6 +229,8 @@ class WiLoRRetargetFilter:
             if self.raw_wrist_prev is not None:
                 speed = np.linalg.norm(wrist - self.raw_wrist_prev) / max(dt,1e-4)
                 if speed > self.max_wrist_speed:
+                    if self.calibrated:
+                        return self.pause_after_ready("wrist velocity jump")
                     last_good = self.last_good
                     self.reset()
                     if last_good is None:
@@ -193,21 +246,73 @@ class WiLoRRetargetFilter:
             if not (0.025 < palm_width < 0.25):
                 raise ValueError('Unexpected palm width: check WiLoR units')
             R_hand = palm_rotation(P)
+            # Require an open hand, stable in position/orientation for 7 s.
+            # A sample is eligible only with fresh RealSense depth and one detected hand.
+            fingers_extended = sum(
+                np.linalg.norm(P[tip] - P[0]) > 1.13 * np.linalg.norm(P[pip] - P[0])
+                for tip, pip in ((8,6), (12,10), (16,14), (20,18))
+            ) >= 4
+            if not self.calibrated:
+                stable = bool(calibration_eligible and fingers_extended)
+                if stable and self.calib_wrist:
+                    stable = (np.linalg.norm(wrist - np.median(self.calib_wrist, axis=0)) <= 0.025
+                              and np.rad2deg(Rotation.from_matrix(self.calib_rot[-1].T @ R_hand).magnitude()) <= 15.0)
+                if not stable:
+                    self.calibration_start = None
+                    self.calib_wrist.clear()
+                    self.calib_rot.clear()
+                    self.calibration_status = "CALIBRATION: open/hold one hand still; timer reset"
+                    return None
+                if self.calibration_start is None:
+                    self.calibration_start = t
+                self.calib_wrist.append(wrist.copy())
+                self.calib_rot.append(R_hand.copy())
+                # Restrict moving window so a slow drift cannot accumulate.
+                if len(self.calib_wrist) > 150:
+                    self.calib_wrist.pop(0)
+                    self.calib_rot.pop(0)
+                elapsed = t - self.calibration_start
+                if elapsed < self.calibration_seconds:
+                    self.calibration_status = f"CALIBRATING open hand: {elapsed:.1f}/{self.calibration_seconds:.1f} s"
+                    return None
+                self.p0 = np.median(self.calib_wrist, axis=0)
+                self.R_hand0 = R_hand.copy()
+                self.R_filtered = R_hand.copy()
+                self.kf = PositionKalman(self.kalman_acceleration_std, self.kalman_measurement_std)
+                self.translation_anchor = self.p0.copy()
+                self.translation_output = np.zeros(3)
+                self.calibrated = True
+                self.calibration_status = "READY"
+                self.t_prev = None
+                self.raw_wrist_prev = None
             # Palm coordinates relative to a stable palm origin (wrist landmark).
             tips = (R_hand.T @ (P[TIP_IDS] - P[0]).T).T
             tips_norm = tips / palm_width
-            if self.p0 is None:
-                self.p0 = wrist.copy()
-                self.R_hand0 = R_hand.copy()
-                self.R_filtered = R_hand.copy()
             p = self.kf.update(wrist, dt)
             a = dt / (dt + 1/(2*np.pi*self.orientation_cutoff))
+            R_before = self.R_filtered.copy()
             self.R_filtered = slerp_matrix(self.R_filtered, R_hand, a)
+            instant_omega = np.rad2deg(Rotation.from_matrix(R_before.T @ self.R_filtered).magnitude()) / max(dt, 1e-4)
+            omega_alpha = dt / (dt + 0.15)
+            self.angular_speed_deg_s += omega_alpha * (instant_omega - self.angular_speed_deg_s)
+            blend = float(np.clip((self.angular_speed_deg_s - self.omega_start) /
+                                  (self.omega_full - self.omega_start), 0.0, 1.0))
+            self.deadband_effective_m = (self.position_deadband_m +
+                                         blend * (self.adaptive_deadband_max_m - self.position_deadband_m))
             tips_norm_filt = self.tips_filter.update(tips_norm, dt)
             # Keep metric palm targets in the same consistent WiLoR hand-size scale.
             tips_filt = tips_norm_filt * palm_width
             T = self.T0.copy()
-            delta_cam = p - self.p0
+            # Moving anchor keeps the deadband active even after large translations.
+            # No intentional motion is lost forever: once displacement crosses the
+            # adaptive radius, the excess is integrated into the commanded target.
+            error = p - self.translation_anchor
+            radius = float(np.linalg.norm(error))
+            if radius > self.deadband_effective_m and radius > 1e-9:
+                increment = error * (1.0 - self.deadband_effective_m / radius)
+                self.translation_output += increment
+                self.translation_anchor += increment
+            delta_cam = self.translation_output.copy()
             T[:3,3] = self.T0[:3,3] + self.R_map @ (self.scale * delta_cam)
             R_delta = self.R_hand0.T @ self.R_filtered
             # Relative rotation in the initialized hand frame; applied to EE0.
