@@ -128,6 +128,39 @@ Keys: `2` pose forward, `h` heading reset, `d` pose down again, `r` restart,
 `q` quit. The raw data of both gloves and the key presses are saved, so a
 replay reproduces the session exactly.
 
+### Publish to the Panda recorder on another computer
+
+The WEART computer owns the SDK connection and performs the calibration above.
+From the root of this repository, start the live tracker with ROS publishing:
+
+```bash
+pixi run env ROS_DOMAIN_ID=10 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+  ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET \
+  python imu_palm_odometry/live_arm_tracker.py --ros-publish
+```
+
+On the Panda computer, start the Panda bringup on that same ROS graph, then run
+`pixi run record-panda-weart-imu` in the Panda plugin for a dry run. Complete
+calibration and use `2`, `h`, `d`, and `r` in the tracker window; use `z` in
+the Panda recorder to latch the current pose. Once the frame rotation has been
+measured, the recorder's `--help` describes its hardware and dataset options.
+
+Both machines must use a reachable ROS 2 DDS network and the same domain;
+their DDS interface, multicast or static-peer settings must suit the actual
+network. The Panda task sources `/home/panda-admin/setup_xhandweart.sh`, so
+check its interface and peer address. Pixi activation may override ROS settings;
+the command above sets them inside `pixi run` deliberately. The modified tracker
+file must be present on the WEART computer as well.
+
+The default `/weart/arm_state` topic (`std_msgs/msg/String`) contains one JSON
+object per view update: version, session, sequence, calibration epoch, ready,
+stage, source freshness and, when ready, `position_m` and `rotation` (a 3x3
+forearm-to-arm-world matrix). The publisher and subscriber use best-effort,
+depth-one QoS. Stale IMU data resets calibration; stopping the GUI or losing the
+ROS stream makes the recorder disengage. The tracker refuses to publish CSV
+replay as live robot input. Override the topic with `--ros-topic` on the tracker
+and `--arm-topic` on the recorder.
+
 Simulated with the noise measured on the G1 palm IMU (5-min sessions):
 about 3 cm in the first minute with calibration poses held within 2°,
 about 6 cm with poses within 5°, growing ~0.8 cm/min from heading drift

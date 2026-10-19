@@ -36,6 +36,8 @@ import argparse
 import json
 import queue
 import sys
+import time
+import uuid
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -86,6 +88,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--speed", type=float, default=1.0)
     ap.add_argument("--out", type=Path, help="CSV path (default results/arm_live_<timestamp>.csv)")
     ap.add_argument("--no-save", action="store_true")
+    ap.add_argument("--ros-publish", action="store_true", help="publish live arm state to ROS 2")
+    ap.add_argument("--ros-topic", default="/weart/arm_state", help="ROS 2 arm state topic")
+    ap.add_argument("--max-imu-age-s", type=float, default=0.25,
+                    help="maximum time since either IMU sample; loss requires recalibration")
     return ap.parse_args()
 
 
@@ -111,6 +117,24 @@ class ArmPipeline:
         self.hist_wrist = deque(maxlen=n)
         self.joints = None
         self.t_now = 0.0
+        self.last_segment = {s: None for s in SEGMENTS}
+        self.max_imu_age = args.max_imu_age_s
+        self.calibration_epoch = 0
+        self.sensor_fault = False
+
+    def invalidate(self, reason: str) -> None:
+        self.tracker.reset()
+        self.clocks = {s: SampleClock() for s in SEGMENTS}
+        self.last_segment = {s: None for s in SEGMENTS}
+        self.joints = None
+        self.hist_t.clear()
+        self.hist_wrist.clear()
+        self.calibration_epoch += 1
+        self.sensor_fault = True
+        print(f"{reason}; arm calibration reset", flush=True)
+
+    def fresh(self, now: float) -> bool:
+        return all(t is not None and 0 <= now - t <= self.max_imu_age for t in self.last_segment.values())
 
     def on_sample(self, s) -> None:
         self.queue.put(s)
@@ -129,6 +153,17 @@ class ArmPipeline:
 
     def _feed(self, s) -> None:
         seg = s.point
+        if seg not in self.last_segment:
+            self.invalidate("Unknown IMU source")
+            return
+        previous = self.last_segment[seg]
+        if (not np.isfinite(s.host_time) or not np.isfinite(s.acc_g).all()
+                or not np.isfinite(s.gyro_dps).all() or np.linalg.norm(s.acc_g) < 1e-6):
+            self.invalidate("Invalid IMU sample")
+            return
+        if previous is not None and (s.host_time < previous or s.host_time - previous > self.max_imu_age):
+            self.invalidate(f"{seg} IMU stream interrupted")
+        self.last_segment[seg] = s.host_time
         t = self.clocks[seg].update(s.host_time)
         acc = self.acc_M @ np.asarray(s.acc_g) * G
         gyro = self.gyro_M @ np.deg2rad(np.asarray(s.gyro_dps))
@@ -153,6 +188,8 @@ class ArmPipeline:
         self.last_key_seen[k] = now
         if held or (tr.capture is not None and k in ("2", "h", "d")):
             return
+        if k in KEYS:
+            self.calibration_epoch += 1
         if k == "2":
             tr.start_capture("forward")
         elif k == "h":
@@ -169,10 +206,62 @@ class ArmPipeline:
         return {s: c.rate_hz for s, c in self.clocks.items()}
 
 
+class RosArmPublisher:
+    """One atomic state message per view update; a new session invalidates old latches."""
+
+    def __init__(self, topic: str, max_age: float):
+        import rclpy
+        from rclpy.duration import Duration
+        from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+        from std_msgs.msg import String
+
+        self.rclpy = rclpy
+        self.String = String
+        rclpy.init(args=[])
+        self.node = rclpy.create_node("weart_arm_tracker")
+        qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                         reliability=ReliabilityPolicy.BEST_EFFORT,
+                         lifespan=Duration(seconds=max_age))
+        self.publisher = self.node.create_publisher(String, topic, qos)
+        self.session = uuid.uuid4().hex
+        self.sequence = 0
+        print(f"Publishing arm state on {topic}", flush=True)
+
+    def publish(self, pipe, stream):
+        now = time.perf_counter()
+        source_fresh = bool(stream.receiving and pipe.fresh(now))
+        if not source_fresh and any(t is not None for t in pipe.last_segment.values()) and not pipe.sensor_fault:
+            pipe.invalidate("IMU data stale or connection lost")
+        if source_fresh:
+            pipe.sensor_fault = False
+        tr = pipe.tracker
+        ready = bool(source_fresh and tr.ready and tr.capture is None and pipe.joints is not None)
+        data = {"version": 1, "session": self.session, "sequence": self.sequence,
+                "calibration_epoch": pipe.calibration_epoch, "ready": ready,
+                "stage": tr.stage, "source_fresh": source_fresh}
+        if ready:
+            p = np.asarray(tr.joints()[2], dtype=float)
+            R = np.asarray(tr.segment_R("forearm"), dtype=float)
+            if not np.isfinite(p).all() or not np.isfinite(R).all():
+                pipe.invalidate("Invalid arm pose")
+                data.update(ready=False, stage=pipe.tracker.stage, calibration_epoch=pipe.calibration_epoch)
+            else:
+                data.update(position_m=p.tolist(), rotation=R.tolist())
+        msg = self.String()
+        msg.data = json.dumps(data, allow_nan=False, separators=(",", ":"))
+        self.publisher.publish(msg)
+        self.sequence += 1
+
+    def close(self):
+        self.node.destroy_node()
+        self.rclpy.shutdown()
+
+
 class ArmView:
-    def __init__(self, pipe: ArmPipeline, args, title: str, stream=None):
+    def __init__(self, pipe: ArmPipeline, args, title: str, stream=None, ros_publisher=None):
         self.pipe = pipe
         self.stream = stream
+        self.ros_publisher = ros_publisher
         self.range = args.range_m
         self.history_s = args.history_s
         for key in [k for k in plt.rcParams if k.startswith("keymap.")]:
@@ -222,6 +311,8 @@ class ArmView:
     def update(self, _frame):
         pipe = self.pipe
         pipe.process()
+        if self.ros_publisher is not None:
+            self.ros_publisher.publish(pipe, self.stream)
         tr = pipe.tracker
         stage = tr.stage
         progress = min(f.progress for f in tr.filters.values()) * 100
@@ -271,6 +362,10 @@ def main() -> int:
     args = parse_args()
     if args.forearm_hand == args.upper_arm_hand:
         raise SystemExit("--forearm-hand and --upper-arm-hand must be different gloves (one right, one left)")
+    if not np.isfinite(args.max_imu_age_s) or args.max_imu_age_s <= 0:
+        raise SystemExit("--max-imu-age-s must be positive and finite")
+    if args.replay and args.ros_publish:
+        raise SystemExit("ROS publishing is unavailable during replay")
 
     replay_keys = None
     if args.replay:
@@ -292,15 +387,22 @@ def main() -> int:
 
     from matplotlib.animation import FuncAnimation
 
+    publisher = None
     try:
         stream.start()
-        view = ArmView(pipe, args, title, stream)
+        if args.ros_publish:
+            publisher = RosArmPublisher(args.ros_topic, args.max_imu_age_s)
+        view = ArmView(pipe, args, title, stream, publisher)
         view.anim = FuncAnimation(view.fig, view.update, interval=50, cache_frame_data=False)
         plotting.show()
     except KeyboardInterrupt:
         pass
     finally:
-        stream.stop()
+        try:
+            if publisher is not None:
+                publisher.close()
+        finally:
+            stream.stop()
 
     pipe.process()
     print(f"{len(pipe.raw_rows)} samples | " + " ".join(f"{s} {r:.1f} Hz" for s, r in pipe.rates().items()))
