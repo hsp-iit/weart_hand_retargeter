@@ -12,6 +12,7 @@ wilor-xhand = "python teleoperation/xhand/wilor_xhand_retargeter.py"
 wilor-xhand-ik = "python teleoperation/xhand/wilor_xhand_ik_retargeter.py"
 wilor-gesture-check = "python teleoperation/xhand/wilor_gesture_check.py"
 wilor-xhand-dex = "python teleoperation/xhand/wilor_xhand_dex_retargeter.py"
+xhand-rerun = "python teleoperation/xhand/xhand_rerun_viewer.py"
 
 [dependencies]
 ros-jazzy-desktop = ">=0.11.0,<0.12"
@@ -33,6 +34,7 @@ pytransform3d = ">=3.17.0,<4"
 weartsdk = ">=2.0.3, <3"
 vosk = ">=0.3.45, <0.4"
 dex-retargeting = ">=0.5.0, <0.6"
+rerun-sdk = ">=0.39.0, <0.40"
 
 # dex-retargeting requires the PyPI Pinocchio wheel (pin), which would install a second Pinocchio (plus its own boost
 # and urdfdom) next to the conda one above. The never-true marker drops it, so dex-retargeting uses conda pinocchio.

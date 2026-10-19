@@ -138,6 +138,11 @@ class WiLoRRetargetFilter:
                 and self.calibration_seconds > 0):
             raise ValueError("Invalid calibration/adaptive deadband settings")
         self.calibration_start = None
+        self.calib_valid_seconds = 0.0
+        self.calib_last_accepted_t = None
+        self.calib_last_seen_t = None
+        self.calib_reject_counts = {}
+        self.calibration_diagnostics = {}
         self.calib_wrist = []
         self.calib_rot = []
         self.calibrated = False
@@ -181,6 +186,11 @@ class WiLoRRetargetFilter:
         self.t_prev = self.raw_wrist_prev = self.p0 = None
         self.R_hand0 = self.R_filtered = self.last_good = None
         self.calibration_start = None
+        self.calib_valid_seconds = 0.0
+        self.calib_last_accepted_t = None
+        self.calib_last_seen_t = None
+        self.calib_reject_counts = {}
+        self.calibration_diagnostics = {}
         self.calib_wrist = []
         self.calib_rot = []
         self.calibrated = False
@@ -190,6 +200,23 @@ class WiLoRRetargetFilter:
         self.translation_output = np.zeros(3)
         self.angular_speed_deg_s = 0.0
         self.deadband_effective_m = self.position_deadband_m
+
+    def _calib_reject(self, reason, timestamp):
+        self.calib_reject_counts[reason] = self.calib_reject_counts.get(reason, 0) + 1
+        self.calibration_diagnostics["last_rejection"] = reason
+        self.calibration_diagnostics["reject_counts"] = dict(self.calib_reject_counts)
+        # A short occlusion/outlier pauses acquisition, rather than destroying
+        # a good multi-second sample window. Long losses restart the window.
+        if (self.calib_last_accepted_t is not None and
+                timestamp - self.calib_last_accepted_t > 1.0):
+            self.calib_wrist.clear()
+            self.calib_rot.clear()
+            self.calib_valid_seconds = 0.0
+            self.calib_last_accepted_t = None
+            self.calibration_start = None
+            self.calibration_diagnostics["window_restart"] = reason
+        self.calibration_status = (f"CALIBRATING {self.calib_valid_seconds:.1f}/"
+                                   f"{self.calibration_seconds:.1f} s; waiting: {reason}")
 
     def update(self, landmarks_3d, wrist_camera_xyz, timestamp, calibration_eligible=True):
         """Return None before first valid sample; then invalid samples are held.
@@ -215,8 +242,10 @@ class WiLoRRetargetFilter:
                 # poison every later frame with the old timestamp.  Hold the
                 # previous target for this frame, then initialize safely from
                 # the next measurement (zero position/orientation delta).
+                self._calib_reject("frame_gap_over_500ms", t)
+                self.t_prev = None
+                self.raw_wrist_prev = None
                 last_good = self.last_good
-                self.reset()
                 if last_good is None:
                     return None
                 return RetargetOutput(last_good.ee_target.copy(),
@@ -231,8 +260,10 @@ class WiLoRRetargetFilter:
                 if speed > self.max_wrist_speed:
                     if self.calibrated:
                         return self.pause_after_ready("wrist velocity jump")
+                    self._calib_reject("wrist_speed_outlier", t)
+                    self.t_prev = None
+                    self.raw_wrist_prev = None
                     last_good = self.last_good
-                    self.reset()
                     if last_good is None:
                         return None
                     return RetargetOutput(last_good.ee_target.copy(),
@@ -246,43 +277,101 @@ class WiLoRRetargetFilter:
             if not (0.025 < palm_width < 0.25):
                 raise ValueError('Unexpected palm width: check WiLoR units')
             R_hand = palm_rotation(P)
-            # Require an open hand, stable in position/orientation for 7 s.
-            # A sample is eligible only with fresh RealSense depth and one detected hand.
-            fingers_extended = sum(
+            # WEART-compatible reference acquisition. Use 7 seconds of accepted
+            # observations; reject isolated uncertain measurements without resetting.
+            # Finger extension is diagnostic only because WEART occludes fingertips.
+            fingers_extended_count = sum(
                 np.linalg.norm(P[tip] - P[0]) > 1.13 * np.linalg.norm(P[pip] - P[0])
                 for tip, pip in ((8,6), (12,10), (16,14), (20,18))
-            ) >= 4
+            )
             if not self.calibrated:
-                stable = bool(calibration_eligible and fingers_extended)
-                if stable and self.calib_wrist:
-                    stable = (np.linalg.norm(wrist - np.median(self.calib_wrist, axis=0)) <= 0.025
-                              and np.rad2deg(Rotation.from_matrix(self.calib_rot[-1].T @ R_hand).magnitude()) <= 15.0)
-                if not stable:
-                    self.calibration_start = None
-                    self.calib_wrist.clear()
-                    self.calib_rot.clear()
-                    self.calibration_status = "CALIBRATION: open/hold one hand still; timer reset"
+                self.calibration_diagnostics["fingers_extended_count"] = int(fingers_extended_count)
+                self.calibration_diagnostics["progress_s"] = float(self.calib_valid_seconds)
+                self.calibration_diagnostics["required_s"] = float(self.calibration_seconds)
+                self.calibration_diagnostics["accepted_samples"] = len(self.calib_wrist)
+                self.calibration_diagnostics["reject_counts"] = dict(self.calib_reject_counts)
+                if not calibration_eligible:
+                    self._calib_reject("multiple_hands_or_depth_held", t)
                     return None
+                pos_offset = 0.0
+                angle_offset = 0.0
+                if self.calib_wrist:
+                    pos_offset = float(np.linalg.norm(wrist - np.median(self.calib_wrist, axis=0)))
+                    # Reject gross 3D flips, not small keypoint noise. The final
+                    # orientation reference is obtained from the accepted rotations.
+                    angle_offset = float(np.rad2deg(
+                        Rotation.from_matrix(self.calib_rot[-1].T @ R_hand).magnitude()))
+                self.calibration_diagnostics["position_offset_mm"] = pos_offset * 1000.0
+                self.calibration_diagnostics["angular_step_deg"] = angle_offset
+                # 50 mm / 35 deg are acquisition outlier limits, NOT guarantees
+                # of accuracy. Downstream pose changes still require gating.
+                reason = None
+                if pos_offset > 0.050:
+                    reason = "wrist_position_outlier"
+                elif angle_offset > 35.0:
+                    reason = "palm_orientation_outlier"
+                if reason:
+                    self._calib_reject(reason, t)
+                    return None
+                if self.calib_last_accepted_t is not None:
+                    interval = t - self.calib_last_accepted_t
+                    if interval > 1.0:
+                        self.calib_wrist.clear()
+                        self.calib_rot.clear()
+                        self.calib_valid_seconds = 0.0
+                    else:
+                        # Count supported observation time, not missing time.
+                        self.calib_valid_seconds += min(interval, 0.12)
                 if self.calibration_start is None:
                     self.calibration_start = t
+                self.calib_last_accepted_t = t
                 self.calib_wrist.append(wrist.copy())
                 self.calib_rot.append(R_hand.copy())
-                # Restrict moving window so a slow drift cannot accumulate.
-                if len(self.calib_wrist) > 150:
+                if len(self.calib_wrist) > 200:
                     self.calib_wrist.pop(0)
                     self.calib_rot.pop(0)
-                elapsed = t - self.calibration_start
-                if elapsed < self.calibration_seconds:
-                    self.calibration_status = f"CALIBRATING open hand: {elapsed:.1f}/{self.calibration_seconds:.1f} s"
+                self.calibration_diagnostics["progress_s"] = float(self.calib_valid_seconds)
+                self.calibration_diagnostics["accepted_samples"] = len(self.calib_wrist)
+                if self.calib_valid_seconds < self.calibration_seconds:
+                    self.calibration_status = (f"CALIBRATING WEART-compatible: "
+                                               f"{self.calib_valid_seconds:.1f}/{self.calibration_seconds:.1f} s")
+                    return None
+                if len(self.calib_wrist) < 45:
+                    self.calibration_status = "CALIBRATING: waiting for sufficient distinct samples"
+                    return None
+                # Robust central reference on SO(3): Markley quaternion average,
+                # using quaternions aligned in sign to the first sample.
+                Rs = Rotation.from_matrix(np.asarray(self.calib_rot))
+                quats = Rs.as_quat()
+                dots = quats @ quats[0]
+                quats[dots < 0] *= -1
+                cov = quats.T @ quats
+                vals, vecs = np.linalg.eigh(cov)
+                mean_quat = vecs[:, np.argmax(vals)]
+                mean_rot = Rotation.from_quat(mean_quat)
+                rot_errors = np.rad2deg((mean_rot.inv() * Rs).magnitude())
+                pos_errors = np.linalg.norm(np.asarray(self.calib_wrist) -
+                                            np.median(self.calib_wrist, axis=0), axis=1)
+                self.calibration_diagnostics["p95_rotation_dispersion_deg"] = float(np.percentile(rot_errors, 95))
+                self.calibration_diagnostics["p95_position_dispersion_mm"] = float(np.percentile(pos_errors, 95)*1000)
+                # A noisy WEART pose must not be silently accepted merely because
+                # it survived seven seconds. Keep listening until a stable window.
+                if np.percentile(rot_errors, 95) > 25.0 or np.percentile(pos_errors, 95) > 0.035:
+                    self._calib_reject("unstable_7s_window", t)
+                    self.calib_wrist.clear()
+                    self.calib_rot.clear()
+                    self.calib_valid_seconds = 0.0
+                    self.calib_last_accepted_t = None
                     return None
                 self.p0 = np.median(self.calib_wrist, axis=0)
-                self.R_hand0 = R_hand.copy()
-                self.R_filtered = R_hand.copy()
+                self.R_hand0 = mean_rot.as_matrix()
+                self.R_filtered = self.R_hand0.copy()
                 self.kf = PositionKalman(self.kalman_acceleration_std, self.kalman_measurement_std)
                 self.translation_anchor = self.p0.copy()
                 self.translation_output = np.zeros(3)
                 self.calibrated = True
                 self.calibration_status = "READY"
+                self.calibration_diagnostics["ready"] = True
                 self.t_prev = None
                 self.raw_wrist_prev = None
             # Palm coordinates relative to a stable palm origin (wrist landmark).

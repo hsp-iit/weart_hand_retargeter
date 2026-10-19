@@ -155,6 +155,22 @@ dry-run inspection, with:
 -p replay_joint_topic:=/xhand/wilor_dex_joint_positions
 ```
 
+#### XHand target/actual Rerun overlay
+
+While the dex bridge and the direct XHand driver are running, start this in a
+third terminal:
+
+```bash
+pixi run xhand-rerun
+```
+
+It overlays the post-filter command sent to XHand (orange,
+`/xhand/target_joint_positions`) and EtherCAT feedback (blue,
+`/xhand/joint_positions`). The lower plot is `actual - target` in radians for
+every joint. This viewer only subscribes to ROS topics; it never opens EtherCAT.
+The offset between the two coloured hands and the error traces shows the
+execution/tracking delay. On first use, run `pixi install` to install Rerun.
+
 Other parameters: `config_path`, `output_topic`, and `reset_after_s` (0.5).
 When the hand is lost for longer than `reset_after_s`, the solver restarts
 from scratch. While WiLoR sends nothing, nothing is published, and the driver

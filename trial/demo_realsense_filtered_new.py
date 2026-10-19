@@ -44,6 +44,36 @@ from wilor_retarget_filter import palm_rotation
 MESH_COLOR = (168, 70, 64)  # BGR, purple
 
 
+def extract_mano_global_orientation(output, index, is_right):
+    """Return optional MANO root orientation as a 3x3 rotation matrix.
+
+    IMPORTANT: this matrix is diagnostic only. Coordinate convention must be
+    verified against palm_rotation before any use for Panda commands.
+    """
+    params = output.get("pred_mano_params")
+    if not isinstance(params, dict) or "global_orient" not in params:
+        return None
+    value = params["global_orient"][index]
+    if hasattr(value, "detach"):
+        value = value.detach().cpu().numpy()
+    value = np.asarray(value, dtype=float).squeeze()
+    if value.shape == (3, 3):
+        matrix = value.copy()
+    elif value.shape == (3,):
+        from scipy.spatial.transform import Rotation
+        matrix = Rotation.from_rotvec(value).as_matrix()
+    else:
+        return None
+    # Original WiLoR code mirrors the left-hand estimates. We record ONLY
+    # explicitly right-hand detections, and do not guess further axis flips.
+    if not np.isfinite(matrix).all():
+        return None
+    if (not np.allclose(matrix.T @ matrix, np.eye(3), atol=2e-2)
+            or np.linalg.det(matrix) < 0.9):
+        return None
+    return matrix.tolist()
+
+
 class WristMeasurementStabilizer:
     """Reject implausible depth outliers and bridge very short depth holes.
 
@@ -304,9 +334,11 @@ def main():
                             "depth_held": depth_held,
                             "wrist_camera_xyz_unheld": wrist_xyz_unheld.tolist() if wrist_xyz_unheld is not None else None,
                             "palm_rotation_raw": palm_rotation(joints).tolist(),
+                            "mano_global_orient_raw": extract_mano_global_orientation(output, index, is_right),
                             "valid": bool(result is not None and result.valid),
                             "teleop_ready": bool(filter_pipeline.calibrated and result is not None and result.valid),
                             "calibration_status": filter_pipeline.calibration_status,
+                            "calibration_diagnostics": dict(filter_pipeline.calibration_diagnostics),
                             "adaptive_deadband_mm": float(filter_pipeline.deadband_effective_m * 1000),
                             "angular_speed_filtered_deg_s": float(filter_pipeline.angular_speed_deg_s),
                             "translation_command_cam": filter_pipeline.translation_output.tolist(),

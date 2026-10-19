@@ -102,7 +102,7 @@ JOINT_NAMES = (
 # Limits from robotera/xhand1/urdf/Xhand-urdf/xhand_right/urdf/xhand_right.urdf
 LOWER = np.array([0.0, -0.698, 0.0, -0.174, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 UPPER = np.array([1.833, 1.570, 1.570, 0.174, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919])
-VELOCITY = np.array([8.63, 8.63, 14.38, 14.38, 8.63, 14.38, 8.63, 14.38, 8.63, 14.38, 8.63, 14.38])
+VELOCITY = np.array([16.63, 16.63, 28.38, 28.38, 16.63, 28.38, 16.63, 28.38, 16.63, 28.38, 16.63, 28.38])
 TACTILE_SENSOR_IDS = tuple(range(0x11, 0x16))
 
 
