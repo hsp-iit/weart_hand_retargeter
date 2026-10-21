@@ -148,12 +148,47 @@ working. The 12-DOF target recorded by the checker still comes from the
 `wilor-xhand` mapping. With `-p udp_port:=0` the node reads that topic
 instead of UDP. It publishes the target, in XHand SDK order and capped at
 90 degrees of flexion like the other bridges, to
-`/xhand/wilor_dex_joint_positions`. Use it in the hardware bridge, after
-dry-run inspection, with:
+`/xhand/wilor_dex_joint_positions`. The hardware bridge subscribes to this
+topic when `lerobot_control_mode:=false` (the default):
 
 ```bash
--p replay_joint_topic:=/xhand/wilor_dex_joint_positions
+pixi run --as-is env RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=10 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET \
+  python teleoperation/xhand/weart_xhand_direct_retargeter.py --ros-args \
+  -p enable_hardware:=true \
+  -p lerobot_control_mode:=false \
+  -p max_speed_rad_s:=1.00
 ```
+
+Set `enable_hardware:=false` for a dry-run. For LeRobot replay/policy commands,
+restart the bridge with `lerobot_control_mode:=true`; it then subscribes only
+to `/xhand/replay_joint_positions`. The topic names can be overridden using
+`dex_joint_topic` and `replay_joint_topic`, respectively. Both inputs accept
+`Float64MultiArray` with 12 joint positions in radians, in XHand SDK order.
+Until the first valid command, no joint command is sent; afterwards the bridge
+retains the last valid target. Joint limits, low-pass filtering and speed limits
+apply in both modes.
+
+The current bridge has no WEART tracking subscriptions and does not publish
+`/xhand/weart_joint_positions`. The old `replay_mode` and `external_only_mode`
+parameters have been removed; use only `lerobot_control_mode` to select the
+command source. If a LeRobot teleoperator previously consumed the WEART
+proposal topic, configure it to consume `/xhand/wilor_dex_joint_positions`.
+The LeRobot action output still goes to `/xhand/replay_joint_positions`.
+
+Tactile feedback is independent of the joint command source: the bridge reads
+XHand sensors and publishes the existing force, raw taxel, normalized force,
+and measured joint topics. The existing combined WEART controller can forward
+`/xhand/tactile_normalized` to the thimbles. Alternatively, run the dedicated
+forwarder on the PC connected to WEART Middleware, using the same ROS domain:
+
+```bash
+pixi run --as-is env RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=10 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET \
+  python teleoperation/xhand/xhand_tactile_to_weart_haptics.py
+```
+
+Use one WEART force forwarder. Tactile reset via Shift+X and the configured
+voice topic remains available. The original bridge is preserved unchanged in
+`teleoperation/xhand/weart_xhand_direct_retargeter_old.py`.
 
 #### XHand target/actual Rerun overlay
 
@@ -208,8 +243,8 @@ from the camera. MANO has no metacarpal landmark, so its wrist–MCP–PIP angle
 recorded only as a pose proxy, not as a true MCP flexion.
 
 It does not connect to EtherCAT. To command hardware, run the existing direct
-driver as the sole EtherCAT owner in `lerobot_control_mode`, with
-`replay_joint_topic:=/xhand/wilor_joint_positions`.
+driver as the sole EtherCAT owner with `lerobot_control_mode:=false` and
+`dex_joint_topic:=/xhand/wilor_joint_positions`.
 
 Run the complete pipeline in three terminals. First, start the bridge:
 
@@ -232,9 +267,8 @@ open EtherCAT; it consumes the retargeted 12-joint target topic.
 cd ~/users/mfincato/weart_hand_retargeter
 pixi run python teleoperation/xhand/weart_xhand_direct_retargeter.py --ros-args \
   -p enable_hardware:=false \
-  -p lerobot_control_mode:=true \
-  -p external_only_mode:=true \
-  -p replay_joint_topic:=/xhand/wilor_joint_positions \
+  -p lerobot_control_mode:=false \
+  -p dex_joint_topic:=/xhand/wilor_joint_positions \
   -p max_speed_rad_s:=0.20
 ```
 
@@ -253,13 +287,14 @@ abduction, index MCP, index PIP+DIP, middle MCP/PIP+DIP, ring MCP/PIP+DIP,
 pinky MCP/PIP+DIP. The mapper applies limits: thumb abduction 0–105°, index
 abduction −10–10°, all remaining axes 0–90°.
 
-Start the WEART controller once, then run **one** XHand retargeter. The scripts
+For the legacy WEART tracking profiles, start the WEART controller once, then
+run **one** legacy XHand retargeter. These scripts
 subscribe to typed `/weart/{thumb,index,middle}/state` topics and publish the same XHand topics;
 running multiple retargeters would make them contend for the hardware connection.
 
 ```bash
 source /opt/ros/jazzy/setup.bash  # or the ROS 2 environment used by this project
-python3 teleoperation/xhand/weart_xhand_direct_retargeter.py
+python3 teleoperation/xhand/weart_xhand_direct_retargeter_old.py
 ```
 
 For small objects, the separate pinch profile uses the XHand index lateral

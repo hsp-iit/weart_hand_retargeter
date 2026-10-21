@@ -82,6 +82,7 @@ weart_combined_controller:
 # Example XHAND setup: set
 #   hand_control: "xhand"
 #   tactile_sensor: "xhand"
-# to drive the XHAND (via teleoperation/xhand/weart_xhand_direct_retargeter.py,
-# reading /weart/{thumb,index,middle}/state published by this node) and feed
-# its own tactile sensors (/xhand/tactile_normalized) back into WEART.
+# to feed XHAND tactile sensors (/xhand/tactile_normalized) back into WEART.
+# The current weart_xhand_direct_retargeter.py takes joint commands from Dex
+# or LeRobot; it does not consume this node's WEART tracking topics.
+# Legacy WEART joint control is in weart_xhand_direct_retargeter_old.py.

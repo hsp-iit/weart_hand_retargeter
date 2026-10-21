@@ -1,72 +1,34 @@
 #!/usr/bin/env python3
-"""
-WEART retargeting + Robotera XHAND EtherCAT bridge.
+"""Topic-driven Robotera XHAND bridge with tactile feedback for WEART.
 
-It can operate in three modes:
-  - subscribe to the typed WEART finger state topics;
-  - map normalized WEART closure/adduction to the 12 XHAND joints;
-  - standalone (default): map WEART and command XHAND directly;
-  - lerobot_control_mode: publish the WEART proposal, but command hardware
-    only after PandaEE.send_action() returns it on the LeRobot command topic;
-  - replay_mode: ignore WEART and execute replay/policy targets.
+Joint commands are Float64MultiArray messages with 12 radians in SDK order:
+  - lerobot_control_mode=false (default): subscribe to dex_joint_topic;
+  - lerobot_control_mode=true: subscribe to replay_joint_topic from LeRobot.
+
+WEART tracking never drives the joints. XHAND tactile and measured joint
+publishers remain available; xhand_tactile_to_weart_haptics.py (or the combined
+WEART controller) forwards normalized tactile forces to the WEART devices.
+The selected command source is configured at startup. The last valid target
+is retained until another valid command arrives.
 """
 
 from __future__ import annotations
 
 import atexit
-import ctypes
 import select
 import sys
 import termios
 import threading
 import tty
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
 
 import numpy as np
 
-from ament_index_python.packages import get_package_prefix
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray, String
 
-
-def _load_weart_type_support() -> None:
-    """Make generated ROS libraries visible to the capability-enabled Python.
-
-    That interpreter runs in the dynamic linker's secure mode, which ignores
-    LD_LIBRARY_PATH. Load the workspace's message libraries by absolute path
-    so ROS can also resolve them when creating subscriptions.
-    """
-    lib_dir = Path(get_package_prefix("weart_interfaces")) / "lib"
-    for suffix in (
-        "rosidl_generator_c",
-        "rosidl_typesupport_introspection_c",
-        "rosidl_typesupport_fastrtps_c",
-        "rosidl_typesupport_c",
-        # rclpy dynamically imports this extension when creating the first
-        # WeartFingerState subscription.  The EtherCAT capability-enabled
-        # interpreter ignores LD_LIBRARY_PATH, so preload it by full path too.
-        "rosidl_generator_py",
-    ):
-        ctypes.CDLL(
-            str(lib_dir / f"libweart_interfaces__{suffix}.so"),
-            mode=ctypes.RTLD_GLOBAL,
-        )
-
-
-try:
-    _load_weart_type_support()
-    from weart_interfaces.msg import WeartFingerState
-    WEART_INTERFACE_ERROR = None
-except Exception as exc:
-    # External sources (e.g. WiLoR) do not need the custom WEART messages.
-    # Keep the hardware bridge usable when only standard ROS message types are
-    # present, but retain a clear error for the normal WEART-driven modes.
-    WeartFingerState = None
-    WEART_INTERFACE_ERROR = exc
 
 try:
     from xhand_controller import xhand_control
@@ -104,35 +66,6 @@ LOWER = np.array([0.0, -0.698, 0.0, -0.174, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
 UPPER = np.array([1.833, 1.570, 1.570, 0.174, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919, 1.919])
 VELOCITY = np.array([16.63, 16.63, 28.38, 28.38, 16.63, 28.38, 16.63, 28.38, 16.63, 28.38, 16.63, 28.38])
 TACTILE_SENSOR_IDS = tuple(range(0x11, 0x16))
-
-
-@dataclass
-class WeartSample:
-    closure: float = 0.0
-    adduction: float = 1.0
-
-
-def clamp(x: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, x))
-
-
-def sample_from_message(msg: WeartFingerState, *, require_adduction: bool) -> WeartSample:
-    closure = float(msg.closure)
-    if not np.isfinite(closure):
-        raise ValueError("non-finite WEART closure")
-    if require_adduction and not msg.adduction_valid:
-        raise ValueError("WEART thumb adduction is unavailable")
-    adduction = float(msg.adduction) if msg.adduction_valid else 1.0
-    if not np.isfinite(adduction):
-        raise ValueError("non-finite WEART adduction")
-    return WeartSample(
-        closure=clamp(closure, 0.0, 1.0),
-        adduction=clamp(adduction, 0.0, 1.0),
-    )
-
-
-def shaped_closure(closure: float, exponent: float) -> float:
-    return clamp(float(closure), 0.0, 1.0) ** max(float(exponent), 1e-3)
 
 
 def normalize_tactile_force(
@@ -325,12 +258,8 @@ class WeartXHandDirectRetargetingNode(Node):
         self.declare_parameter("kd", 0)
         self.declare_parameter("tor_max", 300)
         self.declare_parameter("control_mode", 3)
-        self.declare_parameter("closure_scale", 0.9)
-        self.declare_parameter("closure_exponent", 1.35)
         self.declare_parameter("low_pass_alpha", 0.25)
         self.declare_parameter("max_speed_rad_s", 1.5)
-        self.declare_parameter("mirror_middle_to_ring_little", True)
-        self.declare_parameter("max_sample_age_s", 0.30)
         self.declare_parameter("publish_xhand_tactile", True)
         self.declare_parameter("tactile_rate_hz", 20.0)
         self.declare_parameter("tactile_full_scale_n", 20.0)
@@ -338,19 +267,12 @@ class WeartXHandDirectRetargetingNode(Node):
         self.declare_parameter("enable_voice_tactile_reset", True)
         self.declare_parameter("voice_tactile_reset_topic", "/speech/recognized")
         self.declare_parameter("voice_tactile_reset_phrase", "azzera")
-        # In this mode WEART only generates proposed joint targets. LeRobot
-        # must echo them through replay_joint_topic before EtherCAT is driven.
-        self.declare_parameter("lerobot_control_mode", True)
-        self.declare_parameter("replay_mode", False)
+        self.declare_parameter("lerobot_control_mode", False)
+        self.declare_parameter("dex_joint_topic", "/xhand/wilor_dex_joint_positions")
         self.declare_parameter("replay_joint_topic", "/xhand/replay_joint_positions")
-        self.declare_parameter("external_only_mode", False)
 
-        self.closure_scale = float(self.get_parameter("closure_scale").value)
-        self.closure_exponent = float(self.get_parameter("closure_exponent").value)
         self.low_pass_alpha = float(self.get_parameter("low_pass_alpha").value)
         self.max_speed_rad_s = float(self.get_parameter("max_speed_rad_s").value)
-        self.mirror_middle = bool(self.get_parameter("mirror_middle_to_ring_little").value)
-        self.max_sample_age_s = float(self.get_parameter("max_sample_age_s").value)
         self.publish_xhand_tactile = bool(self.get_parameter("publish_xhand_tactile").value)
         self.tactile_full_scale_n = float(self.get_parameter("tactile_full_scale_n").value)
         self.tactile_deadband_n = float(self.get_parameter("tactile_deadband_n").value)
@@ -359,27 +281,15 @@ class WeartXHandDirectRetargetingNode(Node):
             self.get_parameter("voice_tactile_reset_phrase").value
         ).strip().lower()
         self.lerobot_control_mode = bool(self.get_parameter("lerobot_control_mode").value)
-        self.replay_mode = bool(self.get_parameter("replay_mode").value)
-        self.external_only_mode = bool(self.get_parameter("external_only_mode").value)
+        self.dex_joint_topic = str(self.get_parameter("dex_joint_topic").value)
         self.replay_joint_topic = str(self.get_parameter("replay_joint_topic").value)
-        if self.lerobot_control_mode and self.replay_mode:
-            raise ValueError("lerobot_control_mode and replay_mode are mutually exclusive")
-        if self.external_only_mode and not (self.lerobot_control_mode or self.replay_mode):
-            raise ValueError("external_only_mode requires lerobot_control_mode or replay_mode")
-        if not self.external_only_mode and WeartFingerState is None:
-            raise RuntimeError(
-                "weart_interfaces is unavailable. Source this workspace before using "
-                "WEART input, or use external_only_mode:=true for an external target source."
-            ) from WEART_INTERFACE_ERROR
+        self.command_topic = (
+            self.replay_joint_topic if self.lerobot_control_mode else self.dex_joint_topic
+        )
 
-        self.samples: Dict[str, WeartSample] = {}
-        self.last_rx_time: Dict[str, float] = {}
-        self.seen_first_sample = set()
         self.current_q = np.zeros(12, dtype=float)
-        self.weart_target_q = np.zeros(12, dtype=float)
-        self.replay_target: np.ndarray | None = None
+        self.command_target: np.ndarray | None = None
         self.last_control_time_s = self.now_s()
-        self.last_weart_target_time_s = self.last_control_time_s
 
         self.driver = XHandDirectDriver(
             enabled=bool(self.get_parameter("enable_hardware").value),
@@ -398,23 +308,13 @@ class WeartXHandDirectRetargetingNode(Node):
         if self.driver.enabled:
             measured_q, _, _ = self.driver.read_measured_state(force_update=False)
             self.current_q = np.clip(measured_q, LOWER, UPPER)
-            self.weart_target_q = self.current_q.copy()
 
-        if not self.external_only_mode:
-            for finger in ("thumb", "index", "middle"):
-                self.create_subscription(
-                    WeartFingerState,
-                    f"/weart/{finger}/state",
-                    lambda msg, finger_name=finger: self.weart_callback(finger_name, msg),
-                    20,
-                )
-        if self.replay_mode or self.lerobot_control_mode:
-            self.create_subscription(
-                Float64MultiArray,
-                self.replay_joint_topic,
-                self.replay_joint_callback,
-                20,
-            )
+        self.create_subscription(
+            Float64MultiArray,
+            self.command_topic,
+            self.joint_command_callback,
+            20,
+        )
         if self.enable_voice_tactile_reset:
             voice_topic = str(self.get_parameter("voice_tactile_reset_topic").value)
             self.create_subscription(String, voice_topic, self.voice_reset_callback, 20)
@@ -424,9 +324,6 @@ class WeartXHandDirectRetargetingNode(Node):
             )
 
         self.target_pub = self.create_publisher(Float64MultiArray, "/xhand/target_joint_positions", 20)
-        self.weart_target_pub = self.create_publisher(
-            Float64MultiArray, "/xhand/weart_joint_positions", 20
-        )
         # Measured state for recorder consumers. This node is the only EtherCAT
         # owner, so downstream processes must subscribe instead of opening XHand.
         self.joint_state_pub = self.create_publisher(Float64MultiArray, "/xhand/joint_positions", 20)
@@ -436,8 +333,6 @@ class WeartXHandDirectRetargetingNode(Node):
         )
         self.tactile_norm_pub = self.create_publisher(Float64MultiArray, "/xhand/tactile_normalized", 20)
         self.tactile_raw_pub = self.create_publisher(Float64MultiArray, "/xhand/tactile_force_norms", 20)
-        self.diag_counter = 0
-        self.wait_diag_counter = 0
 
         rate_hz = float(self.get_parameter("control_rate_hz").value)
         self.timer = self.create_timer(1.0 / max(rate_hz, 1.0), self.control_step)
@@ -459,27 +354,15 @@ class WeartXHandDirectRetargetingNode(Node):
         if self.driver.enabled:
             self.start_keyboard_listener()
 
-        self.get_logger().info("WEART -> XHAND direct retargeter started.")
+        self.get_logger().info("XHAND joint command bridge started.")
         if self.driver.enabled:
             self.get_logger().warning("XHAND HARDWARE OUTPUT ENABLED.")
         else:
             self.get_logger().warning("Dry-run mode: publishing /xhand/target_joint_positions only.")
         if self.publish_xhand_tactile:
             self.get_logger().info("Publishing XHAND tactile values on /xhand/tactile_normalized.")
-        if self.replay_mode:
-            self.get_logger().warning(
-                f"XHAND REPLAY MODE: ignoring WEART commands; listening on {self.replay_joint_topic}."
-            )
-        if self.lerobot_control_mode:
-            self.get_logger().warning(
-                "XHAND LEROBOT CONTROL MODE: WEART publishes proposed targets on "
-                f"/xhand/weart_joint_positions; hardware moves only from {self.replay_joint_topic}."
-            )
-        if self.external_only_mode:
-            self.get_logger().warning(
-                f"XHAND EXTERNAL-ONLY MODE: commanding only {self.replay_joint_topic}; "
-                "WEART subscriptions are disabled."
-            )
+        source = "LeRobot" if self.lerobot_control_mode else "Dex"
+        self.get_logger().info(f"Joint command source: {source} on {self.command_topic}.")
 
     def start_keyboard_listener(self) -> None:
         if not sys.stdin.isatty():
@@ -529,123 +412,32 @@ class WeartXHandDirectRetargetingNode(Node):
     def now_s(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
 
-    def weart_callback(self, finger_name: str, msg: WeartFingerState) -> None:
-        try:
-            sample = sample_from_message(msg, require_adduction=finger_name == "thumb")
-        except ValueError as exc:
-            self.get_logger().warning(
-                f"Ignoring invalid WEART {finger_name} sample: {exc}",
-                throttle_duration_sec=1.0,
-            )
-            return
-        self.samples[finger_name] = sample
-        self.last_rx_time[finger_name] = self.now_s()
-        if finger_name not in self.seen_first_sample:
-            self.seen_first_sample.add(finger_name)
-            sample = self.samples[finger_name]
-            self.get_logger().info(
-                f"First WEART sample for {finger_name}: "
-                f"closure={sample.closure:.3f}, adduction={sample.adduction:.3f}"
-            )
-
     def voice_reset_callback(self, msg: String) -> None:
         text = msg.data.strip().lower()
         if self.voice_tactile_reset_phrase and self.voice_tactile_reset_phrase in text:
             self.reset_tactile_requested.set()
             self.get_logger().info(f"Voice tactile reset requested: {msg.data!r}")
 
-    def replay_joint_callback(self, msg: Float64MultiArray) -> None:
+    def joint_command_callback(self, msg: Float64MultiArray) -> None:
         values = np.asarray(msg.data, dtype=float)
         if values.size != 12 or not np.all(np.isfinite(values)):
             self.get_logger().warning(
-                f"Ignoring invalid XHAND replay target with {values.size} values.",
+                f"Ignoring invalid XHAND joint target with {values.size} values.",
                 throttle_duration_sec=1.0,
             )
             return
-        self.replay_target = np.clip(values, LOWER, UPPER)
-
-    def sample_is_fresh(self, finger_name: str) -> bool:
-        return finger_name in self.last_rx_time and (self.now_s() - self.last_rx_time[finger_name]) <= self.max_sample_age_s
-
-    def target_from_samples(self) -> np.ndarray:
-        q = np.zeros(12, dtype=float)
-
-        thumb = self.samples.get("thumb", WeartSample())
-        index = self.samples.get("index", WeartSample())
-        middle = self.samples.get("middle", WeartSample())
-
-        thumb_c = self.closure_scale * shaped_closure(thumb.closure, self.closure_exponent)
-        index_c = self.closure_scale * shaped_closure(index.closure, self.closure_exponent)
-        middle_c = self.closure_scale * shaped_closure(middle.closure, self.closure_exponent)
-
-        # right_hand_thumb_bend_joint (q[0]) is the thumb's ab/adduction axis
-        # on the real hand (0-105 deg), not flexion despite its URDF name.
-        # Drive it directly from the WEART adduction reading across its full
-        # range so the joint is actually exploited, independent of closure.
-        q[0] = (1.0 - thumb.adduction) * UPPER[0]
-        q[1] = thumb_c * UPPER[1]
-        q[2] = thumb_c * UPPER[2]
-
-        q[3] = 0.0
-        q[4] = index_c * UPPER[4]
-        q[5] = index_c * UPPER[5]
-
-        q[6] = middle_c * UPPER[6]
-        q[7] = middle_c * UPPER[7]
-
-        if self.mirror_middle:
-            q[8] = middle_c * UPPER[8]
-            q[9] = middle_c * UPPER[9]
-            q[10] = middle_c * UPPER[10]
-            q[11] = middle_c * UPPER[11]
-
-        return np.clip(q, LOWER, UPPER)
-
-    def weart_samples_ready(self) -> bool:
-        required = ("thumb", "index", "middle")
-        if not all(name in self.samples for name in required):
-            self.wait_diag_counter += 1
-            if self.wait_diag_counter % 60 == 0:
-                missing = [name for name in required if name not in self.samples]
-                self.get_logger().warning("Waiting for WEART samples on: " + ", ".join(missing))
-            return False
-        if not all(self.sample_is_fresh(name) for name in required):
-            self.get_logger().warning(
-                "WEART data stale; holding XHAND target.", throttle_duration_sec=2.0
-            )
-            return False
-        return True
-
-    def publish_weart_target(self) -> None:
-        """Publish a safe WEART-derived proposal without touching hardware."""
-        if self.weart_samples_ready():
-            now_s = self.now_s()
-            dt = max(now_s - self.last_weart_target_time_s, 1e-3)
-            self.last_weart_target_time_s = now_s
-            target = self.target_from_samples()
-            low_pass = self.weart_target_q + self.low_pass_alpha * (
-                target - self.weart_target_q
-            )
-            max_step = np.minimum(VELOCITY, self.max_speed_rad_s) * dt
-            self.weart_target_q = np.clip(
-                self.weart_target_q
-                + np.clip(low_pass - self.weart_target_q, -max_step, max_step),
-                LOWER,
-                UPPER,
-            )
-
-        msg = Float64MultiArray()
-        msg.data = [float(value) for value in self.weart_target_q]
-        self.weart_target_pub.publish(msg)
+        self.command_target = np.clip(values, LOWER, UPPER)
 
     def execute_external_target(self) -> None:
-        """Apply only the command received from PandaEE.send_action()."""
-        if self.replay_target is None:
-            return
+        """Filter and limit commands from the single selected topic."""
         now_s = self.now_s()
         dt = max(now_s - self.last_control_time_s, 1e-3)
         self.last_control_time_s = now_s
-        low_pass = self.current_q + self.low_pass_alpha * (self.replay_target - self.current_q)
+        # Keep the timer current while waiting, so startup waiting time does
+        # not become a large allowed motion step on the first command.
+        if self.command_target is None:
+            return
+        low_pass = self.current_q + self.low_pass_alpha * (self.command_target - self.current_q)
         max_step = np.minimum(VELOCITY, self.max_speed_rad_s) * dt
         self.current_q = np.clip(
             self.current_q + np.clip(low_pass - self.current_q, -max_step, max_step),
@@ -674,48 +466,7 @@ class WeartXHandDirectRetargetingNode(Node):
                 except Exception as exc:
                     self.get_logger().error(f"Failed to reset XHAND tactile sensors via SDK: {exc}")
 
-        if self.lerobot_control_mode:
-            if not self.external_only_mode:
-                self.publish_weart_target()
-            self.execute_external_target()
-            return
-
-        if self.replay_mode:
-            self.execute_external_target()
-            return
-
-        if not self.weart_samples_ready():
-            return
-
-        now_s = self.now_s()
-        dt = max(now_s - self.last_control_time_s, 1e-3)
-        self.last_control_time_s = now_s
-
-        target = self.target_from_samples()
-        low_pass = self.current_q + self.low_pass_alpha * (target - self.current_q)
-        max_step = np.minimum(VELOCITY, self.max_speed_rad_s) * dt
-        self.current_q = np.clip(self.current_q + np.clip(low_pass - self.current_q, -max_step, max_step), LOWER, UPPER)
-
-        msg = Float64MultiArray()
-        msg.data = [float(v) for v in self.current_q]
-        self.target_pub.publish(msg)
-        self.weart_target_pub.publish(msg)
-
-        try:
-            self.driver.command(self.current_q)
-        except Exception as exc:
-            self.get_logger().error(f"XHAND hardware command failed: {exc}", throttle_duration_sec=1.0)
-
-        self.diag_counter += 1
-        if self.diag_counter % 30 == 0:
-            self.get_logger().info(
-                " | ".join(
-                    f"{name}: c={self.samples[name].closure:.2f}"
-                    for name in ("thumb", "index", "middle")
-                )
-                + " | q="
-                + np.array2string(self.current_q, precision=2, suppress_small=True)
-            )
+        self.execute_external_target()
 
     def tactile_step(self) -> None:
         try:

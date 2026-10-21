@@ -8,7 +8,8 @@ Drop-in alternative to wilor_xhand_retargeter.py / wilor_xhand_ik_retargeter.py,
 The 21 keypoints are in WiLoR / OpenPose order (wrist, thumb1..4, index1..4, ..., pinky1..4), x,y,z each.
 
 It publishes Float64MultiArray with the 12 targets in XHand SDK order on <output_topic>. It never opens EtherCAT:
-run weart_xhand_direct_retargeter.py with replay_joint_topic:=<output_topic> to move the hand.
+run weart_xhand_direct_retargeter.py with lerobot_control_mode:=false and
+dex_joint_topic:=<output_topic> to move the hand.
 
 Calibration: with calibrate_s:=3.0, the operator
   1. holds the hand fully open for the first 3 s of tracking: each finger's curl ratio and direction are mapped to a

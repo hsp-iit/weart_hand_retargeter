@@ -27,7 +27,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from std_msgs.msg import Empty, Float64, String
 
-from weart_xhand_direct_retargeter import LOWER, UPPER, WeartXHandDirectRetargetingNode
+from weart_xhand_direct_retargeter_old import LOWER, UPPER, WeartXHandDirectRetargetingNode
 
 PINCH_TABLE_PATH = Path(__file__).with_name("xhand_pinch_table.csv")
 # Sotto questa closure una posa non e' un pinch e non puo' fare da taratura.
