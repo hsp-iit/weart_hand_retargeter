@@ -43,7 +43,7 @@ sys.path.insert(0, str(HERE))
 
 from imu_model import G, PRESETS, ImuErrorModel  # noqa: E402
 from strapdown import METHODS, EstimatorConfig, PalmEstimator  # noqa: E402
-from weart_stream import (POINT_NAMES, CsvReplayStream, SampleClock, WeartImuStream,  # noqa: E402
+from weart_stream import (START_MODES, POINT_NAMES, CsvReplayStream, SampleClock, WeartImuStream,  # noqa: E402
                           axes_matrix, write_csv)
 import plotting  # noqa: E402
 from plotting import GRID, SURFACE, TEXT, TEXT_2, TRUTH, color, plt  # noqa: E402
@@ -59,6 +59,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--point", choices=POINT_NAMES, help="default: palm live, the first sensor of a replayed file")
     ap.add_argument("--hand", default="right", choices=("right", "left"))
     ap.add_argument("--calibrate", action="store_true", help="run WEART tracking calibration first")
+    ap.add_argument("--start-mode", default="auto", choices=START_MODES,
+                    help="basic: no finger tracking (fingertips not needed); raw: no start command; "
+                         "hand: SDK default, needs the fingertips; auto: try basic, raw, hand")
     ap.add_argument("--methods", default=",".join(METHODS))
     ap.add_argument("--drive", default="ekf", help="estimator that moves the virtual robot target")
     ap.add_argument("--params", type=Path, help="JSON error model from analyze_recording.py (EKF tuning)")
@@ -297,7 +300,8 @@ def main() -> int:
         stream = CsvReplayStream(args.replay, args.point, pipe.on_sample, speed=args.speed)
         title = f"replay {args.replay.name} ({args.speed:g}x)"
     else:
-        stream = WeartImuStream([args.point or "palm"], pipe.on_sample, hand=args.hand, calibrate=args.calibrate)
+        stream = WeartImuStream([args.point or "palm"], pipe.on_sample, hand=args.hand, calibrate=args.calibrate,
+                                start_mode=args.start_mode)
         title = f"live WEART {args.hand} {args.point or 'palm'} IMU"
         input(f"Rest the hand still (on the table) and press Enter; alignment takes {args.align_s:g} s...")
 

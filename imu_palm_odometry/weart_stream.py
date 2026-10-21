@@ -21,6 +21,18 @@ import numpy as np
 
 POINT_NAMES = ("palm", "thumb", "index", "middle")
 FIRST_SAMPLE_TIMEOUT_S = 10.0
+# How the middleware is started before raw data is requested:
+#   basic  StartFromClient without a tracking type: no finger tracking, so the
+#          fingertips (thimbles) should not be needed
+#   raw    no start command at all, only RAW_DATA_ON
+#   hand   SDK default, finger tracking (TrackType1): needs the fingertips
+#   auto   try basic, raw, hand in this order until every sensor streams
+START_MODES = ("auto", "basic", "raw", "hand")
+AUTO_ORDER = ("basic", "raw", "hand")
+AUTO_TIMEOUT_S = 5.0
+# Middleware 3.x refuses StartFromClient while any connected glove has no
+# thimble: "Unable to start, connect at least one thimble and retry".
+MW_ERROR_NO_THIMBLE = 101
 CSV_HEADER = ["host_time_s", "sdk_timestamp", "point", "phase",
               "acc_x_g", "acc_y_g", "acc_z_g", "gyro_x_dps", "gyro_y_dps", "gyro_z_dps"]
 AXES = {"x": 0, "y": 1, "z": 2}
@@ -92,6 +104,19 @@ def uniform_times(host_times: np.ndarray) -> np.ndarray:
     return np.array([clock.update(h) for h in host_times])
 
 
+def is_dummy_sample(acc_g, gyro_dps) -> bool:
+    """Placeholder samples the middleware sends now and then.
+
+    The accelerometer is exactly (0, 0, 0), which a real IMU never reads
+    (gravity is always there), and the gyro repeats one fixed value. They
+    carry no data: drop them instead of treating them as a sensor fault.
+    """
+    a = np.asarray(acc_g, dtype=float)
+    g = np.asarray(gyro_dps, dtype=float)
+    return (not np.isfinite(a).all() or not np.isfinite(g).all()
+            or float(np.linalg.norm(a)) < 1e-6)
+
+
 def axes_matrix(spec: str) -> np.ndarray:
     """'x,y,z' / '-y,x,z': body axis i = signed raw axis named in entry i."""
     M = np.zeros((3, 3))
@@ -137,7 +162,8 @@ class WeartImuStream:
     and weart_all_fingers_publisher first.
     """
 
-    def __init__(self, points, on_sample, hand: str = "right", calibrate: bool = False, sources=None):
+    def __init__(self, points, on_sample, hand: str = "right", calibrate: bool = False, sources=None,
+                 start_mode: str = "auto"):
         if sources is None:
             sources = [(p, hand, p) for p in points]
         unknown = [p for _, _, p in sources if p not in POINT_NAMES]
@@ -148,16 +174,22 @@ class WeartImuStream:
             raise ValueError(f"hand must be 'right' or 'left', got {bad_hands}")
         self.sources = list(sources)
         self.points = [label for label, _, _ in self.sources]
+        if start_mode not in START_MODES:
+            raise ValueError(f"start_mode must be one of {START_MODES}")
         self.on_sample = on_sample
         self.calibrate = calibrate
+        self.start_mode = start_mode
+        self.mode_used = None
+        self.started = False
         self.counts = {p: 0 for p in self.points}
         self.client = None
         self.raw_started = False
         self.bad_messages = 0
+        self.dummy_samples = 0
         self.receiving = False
 
     def start(self) -> None:
-        from weartsdk import (MiddlewareStatusListener, WeArtClient, WeArtCommon,
+        from weartsdk import (DeviceStatusListener, MiddlewareStatusListener, WeArtClient, WeArtCommon,
                               WeArtTrackingCalibration, WeArtTrackingRawData)
 
         ap = {
@@ -171,9 +203,11 @@ class WeartImuStream:
                                   log_level=logging.INFO)
         # Run() starts its receive thread on self._OnReceive: use the buffered one.
         self.client._OnReceive = self._receive_loop
-        calibration = WeArtTrackingCalibration()
-        self.client.AddMessageListener(MiddlewareStatusListener())
-        self.client.AddMessageListener(calibration)
+        self.calibration = WeArtTrackingCalibration()
+        self.mw_status = MiddlewareStatusListener()
+        self.dev_status = DeviceStatusListener()
+        for listener in (self.mw_status, self.dev_status, self.calibration):
+            self.client.AddMessageListener(listener)
         for label, hand, point in self.sources:
             raw = WeArtTrackingRawData(sides[hand], ap[point])
             raw.AddSampleCallback(self._callback_for(label))
@@ -183,35 +217,137 @@ class WeartImuStream:
         self.client.Run()
         if not self.client.IsConnected():
             raise RuntimeError("TCP connection to the WEART middleware failed.")
-        self.client.Start()
-        time.sleep(2.0)
+        self._request_status()
+        time.sleep(0.5)
+        print(self.status_text())
 
+        modes = AUTO_ORDER if self.start_mode == "auto" else (self.start_mode,)
+        timeout = AUTO_TIMEOUT_S if len(modes) > 1 else FIRST_SAMPLE_TIMEOUT_S
+        for i, mode in enumerate(modes):
+            print(f"Start mode '{mode}': ", end="", flush=True)
+            self._start_device(mode, WeArtCommon)
+            missing = self._wait_for_samples(timeout)
+            if not missing:
+                self.mode_used = mode
+                print("all sensors streaming")
+                return
+            print(f"no samples from {missing}")
+            self._request_status()
+            time.sleep(0.5)
+            self._raise_if_thimble_missing()
+            if i < len(modes) - 1:
+                self._stop_device()
+                time.sleep(0.5)
+
+        self._request_status()
+        time.sleep(0.5)
+        missing = [f"{label} ({hand} glove, {point})" for label, hand, point in self.sources
+                   if self.counts[label] == 0]
+        raise RuntimeError(
+            f"no raw samples for {missing} with start mode(s) {list(modes)}.\n"
+            f"{self.status_text()}\n"
+            "Check that every listed glove is switched on and connected in the middleware."
+        )
+
+    def _raise_if_thimble_missing(self) -> None:
+        """Stop trying start modes only if a glove really has no thimble.
+
+        The middleware keeps its last error until a start succeeds, so error
+        101 can be left over from an earlier run: trust the device status.
+        """
+        mw = self.mw_status.LastStatus()
+        if mw.statusCode != MW_ERROR_NO_THIMBLE and "thimble" not in (mw.errorDesc or "").lower():
+            return
+        bare = [f"{getattr(d.handSide, 'name', d.handSide)} glove {d.macAddress}"
+                for d in self.dev_status.LastStatus().devices
+                if d.thimbles and not any(t.connected for t in d.thimbles)]
+        if not bare:
+            return
+        raise RuntimeError(
+            f"the WEART middleware refuses to start (error {mw.statusCode}: {mw.errorDesc.strip()}).\n"
+            f"{self.status_text()}\n"
+            f"Every connected glove needs at least one fingertip (thimble) plugged in"
+            + f"; missing on: {', '.join(bare)}"
+            + ". One is enough: it is not used, it only lets the middleware start."
+        )
+
+    def _start_device(self, mode: str, WeArtCommon) -> None:
+        from weartsdk.WeArtCommon import TrackingType
+
+        if mode == "hand":
+            self.client.Start()
+        elif mode == "basic":
+            self.client.Start(TrackingType.DEFAULT)
+        self.started = mode != "raw"
+        if self.started:
+            time.sleep(2.0)
         if self.calibrate:
-            input("Wear the glove, hold the calibration pose and press Enter...")
-            self.client.StartCalibration()
-            deadline = time.time() + 20.0
-            while not calibration.getResult():
-                if time.time() > deadline:
-                    raise RuntimeError("WEART calibration timed out after 20 s.")
-                time.sleep(0.2)
-            self.client.StopCalibration()
-            print("Calibration done.")
-
+            if mode != "hand":
+                print("(--calibrate skipped: WEART calibration needs finger tracking, start mode 'hand') ",
+                      end="", flush=True)
+            else:
+                self._run_calibration()
         self.client.StartRawData()
         self.raw_started = True
-        deadline = time.time() + FIRST_SAMPLE_TIMEOUT_S
-        while any(self.counts[p] == 0 for p in self.points):
+
+    def _run_calibration(self) -> None:
+        input("Wear the glove, hold the calibration pose and press Enter...")
+        self.client.StartCalibration()
+        deadline = time.time() + 20.0
+        while not self.calibration.getResult():
             if time.time() > deadline:
-                missing = [f"{label} ({hand} glove, {point})" for label, hand, point in self.sources
-                           if self.counts[label] == 0]
-                raise RuntimeError(
-                    f"no raw samples for {missing} within {FIRST_SAMPLE_TIMEOUT_S:g} s. "
-                    "Check that every listed glove is switched on and connected in the middleware. "
-                    "If 'palm' is missing, this device/middleware does not stream a palm IMU: "
-                    "retry with --point index (the thimble IMU is the same kind of sensor), "
-                    "or try --calibrate."
-                )
-            time.sleep(0.01)
+                raise RuntimeError("WEART calibration timed out after 20 s.")
+            time.sleep(0.2)
+        self.client.StopCalibration()
+        print("Calibration done.")
+
+    def _wait_for_samples(self, timeout: float) -> list:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            missing = [p for p in self.points if self.counts[p] == 0]
+            if not missing:
+                return []
+            time.sleep(0.02)
+        return [p for p in self.points if self.counts[p] == 0]
+
+    def _stop_device(self) -> None:
+        for fn, flag in ((self.client.StopRawData, self.raw_started), (self.client.Stop, self.started)):
+            if flag:
+                try:
+                    fn()
+                except Exception:
+                    pass
+        self.raw_started = self.started = False
+
+    def _request_status(self) -> None:
+        from weartsdk import WeArtMessages
+
+        for msg in (WeArtMessages.GetMiddlewareStatus(), WeArtMessages.GetDevicesStatusMessage()):
+            try:
+                self.client._sendMessage(msg)
+            except Exception:
+                pass
+
+    def status_text(self) -> str:
+        """Middleware and per-glove fingertip status as reported by the middleware."""
+        lines = []
+        mw = self.mw_status.LastStatus()
+        if mw.timestamp:
+            err = f", error {mw.statusCode}: {mw.errorDesc}" if mw.statusCode or mw.errorDesc else ""
+            version = mw.version if str(mw.version).startswith("v") else f"v{mw.version}"
+            lines.append(f"middleware: {mw.status.name if hasattr(mw.status, 'name') else mw.status}"
+                         f" ({version}){err}")
+        else:
+            lines.append("middleware: no status received")
+        dev = self.dev_status.LastStatus()
+        for d in dev.devices:
+            side = getattr(d.handSide, "name", d.handSide)
+            thimbles = ", ".join(
+                f"{getattr(t.id, 'name', t.id)}:{'ok' if t.connected else 'MISSING'}"
+                + (f"({t.statusCode} {t.errorDesc})" if t.statusCode or t.errorDesc else "")
+                for t in d.thimbles)
+            lines.append(f"  {side} glove {d.macAddress} battery {d.batteryLevel}% | {thimbles}")
+        return "\n".join(lines)
 
     def _receive_loop(self) -> None:
         """Replacement for WeArtClient._OnReceive.
@@ -261,6 +397,9 @@ class WeartImuStream:
         def on_sample(sample):
             acc = sample.data.accelerometer
             gyro = sample.data.gyroscope
+            if is_dummy_sample((acc.x, acc.y, acc.z), (gyro.x, gyro.y, gyro.z)):
+                self.dummy_samples += 1
+                return
             self.counts[name] += 1
             self.on_sample(RawSample(
                 time.perf_counter(), int(sample.timestamp), name,
@@ -272,16 +411,11 @@ class WeartImuStream:
     def stop(self) -> None:
         if self.client is None:
             return
-        if self.raw_started:
-            try:
-                self.client.StopRawData()
-            except Exception:
-                pass
-        for fn in (self.client.Stop, self.client.Close):
-            try:
-                fn()
-            except Exception:
-                pass
+        self._stop_device()
+        try:
+            self.client.Close()
+        except Exception:
+            pass
         self.client = None
 
 

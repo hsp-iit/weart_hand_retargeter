@@ -2,7 +2,7 @@
 """Wrist position from two IMUs on the arm (case B), without double integration.
 
     glove 1 (right glove)  on the forearm, just above the wrist joint
-    glove 2 (left glove)   on the outer upper arm, midway shoulder-elbow
+    glove 2 (left glove)   on the outer upper arm, 3-6 cm above the elbow
     fixed point            the shoulder (torso against a backrest)
 
 Each IMU only needs its orientation, from a gyro + gravity complementary
@@ -141,11 +141,23 @@ class AttitudeFilter:
 
 
 class ArmTracker:
-    """Two attitude filters + calibration + forward kinematics of the arm."""
+    """Attitude filters + calibration + forward kinematics of the arm.
 
-    def __init__(self, cfg: ArmConfig):
+    `sensors` maps each IMU name to the segment it is strapped to; by default
+    one IMU per segment, named like the segment. Several IMUs on the same
+    segment each get their own filter and calibration, and the segment
+    orientation is their weighted average (`weights`, default equal).
+    """
+
+    def __init__(self, cfg: ArmConfig, sensors: dict | None = None, weights: dict | None = None):
         self.cfg = cfg
-        self.filters = {s: AttitudeFilter(cfg) for s in SEGMENTS}
+        self.sensors = dict(sensors) if sensors else {s: s for s in SEGMENTS}
+        missing = [seg for seg in SEGMENTS if seg not in self.sensors.values()]
+        if missing:
+            raise ValueError(f"no IMU on segment(s) {missing}")
+        self.weights = {n: 1.0 for n in self.sensors}
+        self.weights.update(weights or {})
+        self.filters = {n: AttitudeFilter(cfg) for n in self.sensors}
         self.reset_calibration()
 
     # -- state -----------------------------------------------------------------
@@ -155,9 +167,9 @@ class ArmTracker:
         self.reset_calibration()
 
     def reset_calibration(self) -> None:
-        self.axis = {}        # segment long axis in sensor coordinates
-        self.mount = {}       # segment -> sensor rotation (columns: segment axes in sensor coords)
-        self.heading = {}     # yaw that maps each filter frame onto the common world frame
+        self.axis = {}        # per IMU: segment long axis in sensor coordinates
+        self.mount = {}       # per IMU: segment -> sensor rotation (columns: segment axes in sensor coords)
+        self.heading = {}     # per IMU: yaw that maps its filter frame onto the common world frame
         self.capture = None
         self.down_done = False
         self.forward_done = False
@@ -184,8 +196,8 @@ class ArmTracker:
         return "tracking"
 
     # -- input -----------------------------------------------------------------
-    def update(self, segment: str, t: float, acc: np.ndarray, gyro: np.ndarray) -> None:
-        f = self.filters[segment]
+    def update(self, sensor: str, t: float, acc: np.ndarray, gyro: np.ndarray) -> None:
+        f = self.filters[sensor]
         f.update(t, acc, gyro)
         if self.capture is not None and f.aligned:
             if np.linalg.norm(gyro - f.bias) > self.cfg.still_rate:
@@ -195,7 +207,7 @@ class ArmTracker:
                 self.capture["moving"] = True
                 return
             self.capture["moving"] = False
-            data = self.capture["data"][segment]
+            data = self.capture["data"][sensor]
             data.append((t, f.R.copy()))
             if all(len(d) > 1 and d[-1][0] - d[0][0] >= self.cfg.capture_s
                    for d in self.capture["data"].values()):
@@ -212,7 +224,7 @@ class ArmTracker:
             return False
         if kind == "heading" and not self.forward_done:
             kind = "forward"
-        self.capture = {"kind": kind, "data": {s: [] for s in SEGMENTS}, "moving": False}
+        self.capture = {"kind": kind, "data": {n: [] for n in self.sensors}, "moving": False}
         return True
 
     def _finish_capture(self) -> None:
@@ -220,22 +232,22 @@ class ArmTracker:
         data = {s: np.array([R for _, R in d]) for s, d in self.capture["data"].items()}
         self.capture = None
         if kind == "down":
-            for s in SEGMENTS:
+            for s in self.sensors:
                 a = np.einsum("nji,j->ni", data[s], DOWN).mean(axis=0)
                 self.axis[s] = a / np.linalg.norm(a)
             self.down_done = True
             self.forward_done = False
             self.report = "pose down captured"
             return
-        v = {s: np.einsum("nij,j->ni", data[s], self.axis[s]).mean(axis=0) for s in SEGMENTS}
-        tilt = {s: float(np.degrees(np.arctan2(v[s][2], np.hypot(v[s][0], v[s][1])))) for s in SEGMENTS}
-        lines = [f"{s} {tilt[s]:+.0f}° from horizontal" for s in SEGMENTS]
+        v = {s: np.einsum("nij,j->ni", data[s], self.axis[s]).mean(axis=0) for s in self.sensors}
+        tilt = {s: float(np.degrees(np.arctan2(v[s][2], np.hypot(v[s][0], v[s][1])))) for s in self.sensors}
+        lines = [f"{s} {tilt[s]:+.0f}° from horizontal" for s in self.sensors]
         if max(abs(x) for x in tilt.values()) > self.cfg.max_forward_tilt_deg:
             # Heading from a near-vertical segment is meaningless: keep the old calibration.
             self.report = (f"pose {kind} REJECTED ({', '.join(lines)}): raise the arm straight "
                            f"forward to shoulder height, hold still, press the key again")
             return
-        for s in SEGMENTS:
+        for s in self.sensors:
             a = self.axis[s]
             self.heading[s] = -np.arctan2(v[s][1], v[s][0])
             if kind == "forward":
@@ -247,9 +259,30 @@ class ArmTracker:
         self.report = f"pose {kind} captured: " + ", ".join(lines)
 
     # -- output ----------------------------------------------------------------
+    def sensor_R(self, sensor: str) -> np.ndarray:
+        """Segment -> world rotation as seen by one IMU."""
+        return rot_z(self.heading[sensor]) @ self.filters[sensor].R @ self.mount[sensor]
+
+    def segment_sensors(self, segment: str) -> list:
+        return [n for n, s in self.sensors.items() if s == segment]
+
     def segment_R(self, segment: str) -> np.ndarray:
         """Segment -> world rotation (x along the segment toward the hand)."""
-        return rot_z(self.heading[segment]) @ self.filters[segment].R @ self.mount[segment]
+        names = self.segment_sensors(segment)
+        if len(names) == 1:
+            return self.sensor_R(names[0])
+        # Weighted chordal mean of the per-IMU estimates (exact for equal rotations).
+        M = sum(self.weights[n] * self.sensor_R(n) for n in names)
+        return orthonormalize(M)
+
+    def disagreement_deg(self, segment: str) -> float:
+        """Largest angle between the long axes the IMUs of one segment report."""
+        axes = [self.sensor_R(n)[:, 0] for n in self.segment_sensors(segment)]
+        worst = 0.0
+        for i in range(len(axes)):
+            for j in range(i + 1, len(axes)):
+                worst = max(worst, float(np.degrees(np.arccos(np.clip(axes[i] @ axes[j], -1.0, 1.0)))))
+        return worst
 
     def joints(self):
         """Shoulder, elbow and wrist positions in the world frame [m]."""

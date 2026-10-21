@@ -2,7 +2,7 @@
 """Live wrist position from two WEART gloves on the arm (case B), no robot.
 
     right glove   palm module on the forearm, 2-3 cm above the wrist crease
-    left glove    palm module on the outer upper arm, midway shoulder-elbow
+    left glove    palm module on the outer upper arm, 3-6 cm above the elbow
     shoulder      fixed point: sit with the back against the backrest
 
 Both gloves are read through one WEART connection (stop
@@ -49,7 +49,8 @@ sys.path.insert(0, str(HERE))
 
 from arm_chain import SEGMENTS, ArmConfig, ArmTracker  # noqa: E402
 from imu_model import G  # noqa: E402
-from weart_stream import POINT_NAMES, CsvReplayStream, SampleClock, WeartImuStream, axes_matrix, write_csv  # noqa: E402
+from weart_stream import (START_MODES, POINT_NAMES, CsvReplayStream, SampleClock, WeartImuStream, axes_matrix,
+                          is_dummy_sample, write_csv)  # noqa: E402
 import plotting  # noqa: E402
 from plotting import GRID, SURFACE, TEXT, TEXT_2, TRUTH, plt  # noqa: E402
 
@@ -82,6 +83,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--acc-axes", default="x,y,z")
     ap.add_argument("--gyro-axes", default="x,y,z")
     ap.add_argument("--calibrate", action="store_true", help="run WEART tracking calibration first")
+    ap.add_argument("--start-mode", default="auto", choices=START_MODES,
+                    help="basic: no finger tracking (fingertips not needed); raw: no start command; "
+                         "hand: SDK default, needs the fingertips; auto: try basic, raw, hand")
     ap.add_argument("--range-m", type=float, default=0.7, help="half size of the plotted workspace [m]")
     ap.add_argument("--history-s", type=float, default=30.0)
     ap.add_argument("--replay", type=Path, help="replay a CSV saved by this tool")
@@ -121,6 +125,7 @@ class ArmPipeline:
         self.max_imu_age = args.max_imu_age_s
         self.calibration_epoch = 0
         self.sensor_fault = False
+        self.dummy_samples = 0
 
     def invalidate(self, reason: str) -> None:
         self.tracker.reset()
@@ -157,9 +162,12 @@ class ArmPipeline:
             self.invalidate("Unknown IMU source")
             return
         previous = self.last_segment[seg]
-        if (not np.isfinite(s.host_time) or not np.isfinite(s.acc_g).all()
-                or not np.isfinite(s.gyro_dps).all() or np.linalg.norm(s.acc_g) < 1e-6):
-            self.invalidate("Invalid IMU sample")
+        if not np.isfinite(s.host_time):
+            self.invalidate("Invalid IMU sample time")
+            return
+        if is_dummy_sample(s.acc_g, s.gyro_dps):
+            # Middleware placeholder (accelerometer exactly 0): no data, not a fault.
+            self.dummy_samples += 1
             return
         if previous is not None and (s.host_time < previous or s.host_time - previous > self.max_imu_age):
             self.invalidate(f"{seg} IMU stream interrupted")
@@ -270,7 +278,7 @@ class ArmView:
         self.fig = plt.figure(figsize=(14, 7.5))
         self.fig.canvas.manager.set_window_title("WEART arm tracker")
         gs = self.fig.add_gridspec(3, 2, width_ratios=(1.0, 1.2), left=0.03, right=0.98,
-                                   top=0.92, bottom=0.13, hspace=0.25)
+                                   top=0.92, bottom=0.16, hspace=0.25)
         r = self.range
         ax = self.ax3 = self.fig.add_subplot(gs[:, 0], projection="3d")
         ax.set_xlim(-0.2, r); ax.set_ylim(-r / 1.6, r / 1.6); ax.set_zlim(-r, r / 1.6)
@@ -298,7 +306,7 @@ class ArmView:
             self.lines_t.append(line)
         self.axes_t[0].set_title("Wrist position relative to the shoulder", loc="left")
         self.axes_t[-1].set_xlabel("time [s]")
-        self.status = self.fig.text(0.03, 0.03, "", fontsize=10, family="monospace", color=TEXT,
+        self.status = self.fig.text(0.03, 0.02, "", fontsize=10, family="monospace", color=TEXT,
                                     bbox={"facecolor": SURFACE, "edgecolor": GRID, "boxstyle": "round"})
         self.fig.text(0.98, 0.965, "keys: 2 pose forward · h heading reset · d pose down · r restart · q quit",
                       ha="right", fontsize=9, color=TEXT_2)
@@ -347,11 +355,17 @@ class ArmView:
             link = " | WEART CONNECTION LOST" if not self.stream.receiving else ""
             if self.stream.bad_messages:
                 link += f" | skipped msgs {self.stream.bad_messages}"
+            if self.stream.dummy_samples:
+                link += f" | dropped empty samples {self.stream.dummy_samples}"
         lines = [f"{rates} | t {pipe.t_now:7.1f} s | {stage}{link}"]
         if pipe.joints is not None and tr.ready:
-            W = pipe.joints[2]
+            _, E, W = pipe.joints
+            elev = {s: np.degrees(np.arcsin(np.clip(-tr.segment_R(s)[2, 0], -1, 1))) for s in SEGMENTS}
             lines.append(f"wrist [{W[0] * 100:6.1f} {W[1] * 100:6.1f} {W[2] * 100:6.1f}] cm | "
-                         f"elbow angle {tr.elbow_angle_deg():5.1f}° | {tr.report}")
+                         f"elbow [{E[0] * 100:6.1f} {E[1] * 100:6.1f} {E[2] * 100:6.1f}] cm | "
+                         f"elbow angle {tr.elbow_angle_deg():5.1f}°")
+            lines.append(f"below horizontal: upper arm {elev['upper_arm']:+4.0f}°  forearm {elev['forearm']:+4.0f}° "
+                         f"(90 = pointing down) | {tr.report}")
         else:
             lines.append(tr.report or "waiting for calibration")
         self.status.set_text("\n".join(lines))
@@ -381,7 +395,8 @@ def main() -> int:
         title = f"replay {args.replay.name} ({args.speed:g}x)"
     else:
         sources = [("forearm", args.forearm_hand, args.point), ("upper_arm", args.upper_arm_hand, args.point)]
-        stream = WeartImuStream([], pipe.on_sample, calibrate=args.calibrate, sources=sources)
+        stream = WeartImuStream([], pipe.on_sample, calibrate=args.calibrate, sources=sources,
+                                start_mode=args.start_mode)
         title = f"live: forearm = {args.forearm_hand} glove, upper arm = {args.upper_arm_hand} glove"
         input("Strap both modules, sit against the backrest, let the arm hang down still and press Enter...")
 

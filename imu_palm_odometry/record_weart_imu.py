@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from weart_stream import POINT_NAMES, WeartImuStream, write_csv
+from weart_stream import START_MODES, POINT_NAMES, WeartImuStream, write_csv
 
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +40,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--static-s", type=float, default=10.0, help="still phase at the start [s]")
     ap.add_argument("--duration", type=float, default=0.0, help="total length [s], 0 = until CTRL+C")
     ap.add_argument("--calibrate", action="store_true", help="run WEART tracking calibration first")
+    ap.add_argument("--start-mode", default="auto", choices=START_MODES,
+                    help="basic: no finger tracking (fingertips not needed); raw: no start command; "
+                         "hand: SDK default, needs the fingertips; auto: try basic, raw, hand")
     ap.add_argument("--out", type=Path, help="CSV path (default results/rec_<timestamp>.csv)")
     return ap.parse_args()
 
@@ -59,7 +62,8 @@ def main() -> int:
             if state["recording"]:
                 rows.append((s, state["phase"]))
 
-    stream = WeartImuStream(names, on_sample, hand=args.hand, calibrate=args.calibrate)
+    stream = WeartImuStream(names, on_sample, hand=args.hand, calibrate=args.calibrate,
+                            start_mode=args.start_mode)
     t_start = None
     try:
         input(f"\nRest the hand on the table, completely still, then press Enter "
