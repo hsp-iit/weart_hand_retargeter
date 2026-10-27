@@ -1,5 +1,46 @@
 # WEART haptic controller
 
+## Haptic command recording with LeRobot
+
+`weart_combined_controller` now publishes versioned JSON `std_msgs/String`
+events on `/weart/haptic_command`. These capture every SDK force/stop call,
+including calls made internally by effect updates, with session/sequence IDs,
+monotonic start/end timestamps, force and SDK call status. `sdk_returned` is
+not an actuator acknowledgement. Three initial stop commands establish a known
+zero state; failures and disconnected sends are marked separately.
+
+The node also serves four-timestamp clock exchanges on
+`/weart/haptic_clock/request` and `/weart/haptic_clock/reply`, returning current
+state and a replay of missed events (up to 8,192 retained events). The Panda
+recorder uses this to align commands to observation times without assuming
+synchronized wall clocks, and finishes the alignment before saving episodes.
+
+All events are logged locally to
+`~/.local/state/weart/haptics/<session>.jsonl` (`haptic_log_dir` in the YAML).
+Keep this log for the complete command sequence, including final stops after
+ROS shutdown. LeRobot separately saves its receiver/clock journal and per-frame
+force, validity, status, event IDs and integer nanosecond timestamps.
+
+After updating an installed workspace, rebuild and restart the controller:
+
+```bash
+pixi run colcon build --packages-select weart_combined_controller --symlink-install
+```
+
+No new generated message package is required. Run both PCs on the same ROS
+domain. In `lerobot_plugins/lerobot_robot_panda`, use a **new dataset** for the
+additional columns:
+
+```bash
+pixi run record-panda-xhand --hand-source weart \
+    --repo-id TAPTIC/insert_game_object_cylinder_haptics --no-resume --display-data
+```
+
+Haptic recording is enabled by default for XHAND; `--no-record-haptics` keeps
+the old dataset schema. `--haptic-max-sync-error-ms` defaults to 10 ms. Samples
+with missing events, expired synchronization, SDK errors, or uncertain command
+boundaries are retained with `observation.haptics.valid=0`.
+
 This repository holds `weart_combined_controller`, a ROS 2 Python node that is the
 **sole owner** of the connection to the WEART middleware: it connects, runs the
 interactive glove calibration, publishes raw per-finger tracking data, and drives

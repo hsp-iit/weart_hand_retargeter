@@ -60,6 +60,9 @@ weart_combined_controller:
     weart_port: 13031
     hand_side: "Right"
     force_log_period_s: 1.0
+    # All SDK force/stop calls, including internal effect updates and failures.
+    # One append-only JSONL file per controller process; timestamps are integer ns.
+    haptic_log_dir: "~/.local/state/weart/haptics"
 
     # --- Choose the hand being driven and its tactile feedback source ---
     hand_control: "xhand" # "leap_hand" | "xhand"

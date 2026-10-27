@@ -2,6 +2,8 @@
 .pixi/*
 !.pixi/config.toml
 test*
+!weart_combined_controller/test/
+!weart_combined_controller/test/test_haptic_telemetry.py
 pixi.lock
 build
 install

@@ -50,6 +50,8 @@ from weartsdk import (
     WeArtTrackingRawData,
 )
 
+from .haptic_telemetry import HapticTelemetry, instrument_haptic
+
 
 HAND = WeArtCommon.HandSide.Right
 POLL_SLEEP_S = 0.001
@@ -105,6 +107,7 @@ class CombinedController(Node):
                 ("weart_port", WeArtCommon.DEFAULT_TCP_PORT),
                 ("hand_side", "Right"),
                 ("force_log_period_s", 1.0),
+                ("haptic_log_dir", "~/.local/state/weart/haptics"),
             ],
         )
 
@@ -147,6 +150,14 @@ class CombinedController(Node):
         self._last_force_update = {finger_name: 0.0 for finger_name in FINGERS}
         self._last_force_log = {finger_name: 0.0 for finger_name in FINGERS}
         self._raw_started = False
+        self._haptic_telemetry = HapticTelemetry(
+            self, str(self.get_parameter("haptic_log_dir").value),
+            {name: self.get_parameter(name).value for name in (
+                "tactile_sensor", "hand_side", "xhand_gain", "xhand_deadband",
+                "xhand_smoothing_alpha", "xhand_input_timeout_s", "xhand_weart_max_force",
+            )},
+            connected=lambda: self._client is not None and self._client.IsConnected(),
+        )
 
         self._tactile_subscriptions = []
         if self.tactile_sensor == "gelsight":
@@ -342,11 +353,16 @@ class CombinedController(Node):
             haptic = WeArtHapticObject(self._client)
             haptic.handSideFlag = self._parse_hand_side(self.hand_side)
             haptic.actuationPointFlag = FINGERS[finger_name]["point"]
+            instrument_haptic(haptic, finger_name, self._client, self._haptic_telemetry.record)
             self._haptics[finger_name] = haptic
             self._effects[finger_name] = TouchEffect(temperature, force, texture)
 
     def publish_raw_data(self):
         """Match teleoperation/weart_all_fingers_publisher.py's publish loop exactly."""
+        # Establish a known zero command even when the first tactile samples
+        # are below the deadband and would otherwise never send a stop.
+        for finger_name in FINGERS:
+            self._stop_effect(finger_name, force=True)
         last_timestamp = {finger_name: None for finger_name in FINGERS}
         samples_since_diag = {finger_name: 0 for finger_name in FINGERS}
         latest_closure = {finger_name: 0.0 for finger_name in FINGERS}
@@ -511,6 +527,11 @@ class CombinedController(Node):
         haptic = self._haptics.get(finger_name)
         effect = self._effects.get(finger_name)
         if not self._client or not self._client.IsConnected() or not effect or not haptic:
+            now = time.monotonic_ns()
+            self._haptic_telemetry.record(
+                finger_name, force_value, "force", "disconnected", now, now,
+                "SDK send skipped: client or haptic effect unavailable",
+            )
             return
         with self._weart_lock:
             try:
@@ -534,19 +555,18 @@ class CombinedController(Node):
             except Exception as exc:
                 self.get_logger().error(f"Failed to send WEART force: {exc}")
 
-    def _stop_effect(self, finger_name):
+    def _stop_effect(self, finger_name, force=False):
         haptic = self._haptics.get(finger_name)
         effect = self._effects.get(finger_name)
-        if not self._effect_active[finger_name] or not haptic or not effect:
+        if (not self._effect_active[finger_name] and not force) or not haptic or not effect:
             return
         with self._weart_lock:
             try:
                 haptic.RemoveEffect(effect)
                 haptic.SendMessage(WeArtMessages.StopForceMessage())
+                self._effect_active[finger_name] = False
             except Exception as exc:
                 self.get_logger().warning(f"Failed to stop WEART effect: {exc}")
-            finally:
-                self._effect_active[finger_name] = False
 
     def _watchdog(self):
         for finger_name, last_update in self._last_force_update.items():
@@ -606,8 +626,11 @@ def main(args=None):
             print(f"Combined controller failed: {exc}")
     finally:
         if node is not None:
-            node.shutdown()
-            node.destroy_node()
+            try:
+                node.shutdown()
+            finally:
+                node._haptic_telemetry.close()
+                node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
 
