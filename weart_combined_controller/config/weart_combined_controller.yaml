@@ -82,6 +82,21 @@ weart_combined_controller:
     xhand_input_timeout_s: 0.5
     xhand_weart_max_force: 0.68
 
+    # Detect abrupt changes of the resultant xyz force BEFORE normalization.
+    # Topic order: thumb xyz, index xyz, middle xyz, [ring xyz, little xyz].
+    xhand_impact_enabled: true
+    xhand_force_topic: /xhand/tactile_forces
+    xhand_impact_mode: force_pulse # force_pulse | vibration
+    # Threshold units are those returned by the XHAND force SDK, and units/s.
+    xhand_impact_min_delta: 0.5
+    xhand_impact_min_rate: 20.0
+    xhand_impact_cooldown_s: 0.25
+    # Force pulse: zero for 20 ms -> peak for 80 ms -> latest base force.
+    # The peak intentionally bypasses smoothing and xhand_weart_max_force.
+    xhand_impact_reset_s: 0.02
+    xhand_impact_duration_s: 0.08
+    xhand_impact_peak: 1.0
+
 # Example XHAND setup: set
 #   hand_control: "xhand"
 #   tactile_sensor: "xhand"

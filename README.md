@@ -100,6 +100,50 @@ force on the topics configured in
 `weart_combined_controller/config/weart_combined_controller.yaml`
 (`geometry_msgs/Vector3`, `z` = compression force).
 
+### XHAND impact feedback
+
+With `tactile_sensor: xhand`, the controller reads continuous pressure from
+`/xhand/tactile_normalized` and detects impacts independently on the resultant
+xyz vectors from `/xhand/tactile_forces`. Both are published by
+`teleoperation/xhand/weart_xhand_direct_retargeter.py`. Do not use the per-taxel
+`/xhand/tactile_raw_forces` topic for impact detection.
+
+Impact feedback is enabled by default (`xhand_impact_enabled: true`,
+`xhand_impact_mode: force_pulse`). A vector change of at least
+`xhand_impact_min_delta: 0.5` and rate of at least
+`xhand_impact_min_rate: 20.0` triggers this sequence for the affected finger:
+
+1. Zero force for `xhand_impact_reset_s: 0.02` seconds.
+2. Force `xhand_impact_peak: 1.0` for `xhand_impact_duration_s: 0.08` seconds.
+3. Restore the latest filtered continuous-pressure command.
+
+Detection precedes normalization and can detect direction changes or impacts
+above the normal full scale. Thresholds use SDK force units and units/second;
+they need tuning with the actual sensors. The pulse bypasses the ordinary
+`xhand_weart_max_force: 0.68` cap and smoothing. A 0.25 s cooldown suppresses
+repeated detections; an active pulse cannot be restarted. A nonblocking 5 ms
+timer advances the sequence, so durations are nominal and depend on callback
+and middleware latency. At the driver's default 20 Hz, impacts shorter than
+the 50 ms sampling interval can be missed.
+
+Missing normalized input for 0.5 s cancels feedback. Disconnection cancels a
+pending peak; reconnection restores the latest base command, or zero if stale.
+Shutdown stops the effects. `xhand_impact_enabled: false` disables detection;
+the alternative `vibration` mode uses a texture cue without interrupting pressure.
+`/weart/<finger>/force_command` reports SDK-returned commands and
+`/weart/<finger>/impact` reports detected vector-change magnitudes; neither
+topic acknowledges physical actuator execution. The detailed haptic telemetry
+continues recording zero/peak/restore sends and failures.
+
+After changing the source, rebuild and restart the controller:
+
+```bash
+pixi run colcon build --packages-select weart_combined_controller --symlink-install
+# In the Pixi shell:
+source install/setup.bash
+ros2 launch weart_combined_controller weart_combined_controller.launch.py
+```
+
 ## Teleoperation scripts
 
 The `teleoperation/` directory holds standalone experimentation scripts used

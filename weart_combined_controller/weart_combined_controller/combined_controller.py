@@ -32,7 +32,7 @@ import time
 import rclpy
 from geometry_msgs.msg import Vector3
 from rclpy.node import Node
-from std_msgs.msg import Float64MultiArray, String
+from std_msgs.msg import Float64, Float64MultiArray, String
 from weart_interfaces.msg import WeartFingerState
 from weartsdk import (
     DeviceStatusListener,
@@ -51,6 +51,7 @@ from weartsdk import (
 )
 
 from .haptic_telemetry import HapticTelemetry, instrument_haptic
+from .impact_detection import ForceImpactDetector
 
 
 HAND = WeArtCommon.HandSide.Right
@@ -103,6 +104,15 @@ class CombinedController(Node):
                 ("xhand_smoothing_alpha", 0.35),
                 ("xhand_input_timeout_s", 0.5),
                 ("xhand_weart_max_force", 0.68),
+                ("xhand_impact_enabled", True),
+                ("xhand_force_topic", "/xhand/tactile_forces"),
+                ("xhand_impact_mode", "force_pulse"),
+                ("xhand_impact_min_delta", 0.5),
+                ("xhand_impact_min_rate", 20.0),
+                ("xhand_impact_cooldown_s", 0.25),
+                ("xhand_impact_reset_s", 0.02),
+                ("xhand_impact_duration_s", 0.08),
+                ("xhand_impact_peak", 1.0),
                 ("weart_ip", WeArtCommon.DEFAULT_IP_ADDRESS),
                 ("weart_port", WeArtCommon.DEFAULT_TCP_PORT),
                 ("hand_side", "Right"),
@@ -150,11 +160,37 @@ class CombinedController(Node):
         self._last_force_update = {finger_name: 0.0 for finger_name in FINGERS}
         self._last_force_log = {finger_name: 0.0 for finger_name in FINGERS}
         self._raw_started = False
+        self._base_force_commands = {name: 0.0 for name in FINGERS}
+        self._last_force_commands = {name: 0.0 for name in FINGERS}
+        self._impact_phase = {name: None for name in FINGERS}
+        self._impact_until = {name: 0.0 for name in FINGERS}
+        self._force_command_publishers = {
+            name: self.create_publisher(Float64, f"/weart/{name}/force_command", 20)
+            for name in FINGERS
+        }
+        self._impact_publishers = {
+            name: self.create_publisher(Float64, f"/weart/{name}/impact", 20)
+            for name in FINGERS
+        }
+        self.xhand_impact_enabled = bool(self.get_parameter("xhand_impact_enabled").value)
+        self.xhand_impact_mode = str(self.get_parameter("xhand_impact_mode").value)
+        if self.xhand_impact_mode not in ("force_pulse", "vibration"):
+            raise ValueError("xhand_impact_mode must be force_pulse or vibration")
+        for name in ("min_delta", "min_rate", "cooldown_s", "reset_s", "duration_s", "peak"):
+            value = float(self.get_parameter(f"xhand_impact_{name}").value)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"xhand_impact_{name} must be finite and positive")
+            setattr(self, f"xhand_impact_{name}", value)
+        if self.xhand_impact_peak > 1.0:
+            raise ValueError("xhand_impact_peak must be <= 1")
         self._haptic_telemetry = HapticTelemetry(
             self, str(self.get_parameter("haptic_log_dir").value),
             {name: self.get_parameter(name).value for name in (
                 "tactile_sensor", "hand_side", "xhand_gain", "xhand_deadband",
                 "xhand_smoothing_alpha", "xhand_input_timeout_s", "xhand_weart_max_force",
+                "xhand_impact_enabled", "xhand_force_topic", "xhand_impact_mode",
+                "xhand_impact_min_delta", "xhand_impact_min_rate", "xhand_impact_cooldown_s",
+                "xhand_impact_reset_s", "xhand_impact_duration_s", "xhand_impact_peak",
             )},
             connected=lambda: self._client is not None and self._client.IsConnected(),
         )
@@ -200,8 +236,20 @@ class CombinedController(Node):
                     20,
                 )
             ]
+            self._impact_detectors = {
+                name: ForceImpactDetector(
+                    self.xhand_impact_min_delta, self.xhand_impact_min_rate,
+                    self.xhand_impact_cooldown_s, self._force_timeout_s,
+                ) for name in FINGERS
+            }
+            if self.xhand_impact_enabled:
+                self._tactile_subscriptions.append(self.create_subscription(
+                    Float64MultiArray, str(self.get_parameter("xhand_force_topic").value),
+                    self._on_xhand_forces, 20,
+                ))
 
         self._force_watchdog = self.create_timer(0.1, self._watchdog)
+        self._impact_timer = self.create_timer(0.005, self._tick_impacts)
 
         self._middleware_listener = MiddlewareStatusListener()
         self._device_listener = DeviceStatusListener()
@@ -523,7 +571,115 @@ class CombinedController(Node):
                 + " | ".join(f"{name}={value:.2f}" for name, value in sent.items())
             )
 
+    def _on_xhand_forces(self, message):
+        """Detect changes in resultant xyz vectors, before clipping/smoothing."""
+        if not self.xhand_impact_enabled or len(message.data) < 9:
+            return
+        now = time.monotonic()
+        for index, name in enumerate(FINGERS):
+            vector = tuple(float(v) for v in message.data[3 * index:3 * index + 3])
+            impact = self._impact_detectors[name].update(vector, now)
+            last = self._last_force_update[name]
+            if impact and last and now - last <= self._force_timeout_s:
+                self._start_impact(name, now, *impact)
+
+    def _force_pulse_active(self, finger_name):
+        return self._impact_phase[finger_name] in ("reset", "peak", "restore")
+
+    def _start_impact(self, finger_name, now, delta, rate):
+        """Start a nonblocking reset/peak/restore sequence for one finger."""
+        if self._impact_phase[finger_name] is not None:
+            return
+        if self.xhand_impact_mode == "vibration":
+            self._impact_phase[finger_name] = "vibration"
+            if not self._update_impact_texture(finger_name):
+                self._impact_phase[finger_name] = None
+                return
+            self._impact_until[finger_name] = now + self.xhand_impact_duration_s
+        else:
+            # Only send a peak after a successful zero command. A failed send
+            # may still have partially changed SDK state: restore the base.
+            if not self._apply_force(finger_name, 0.0):
+                self._impact_phase[finger_name] = "restore"
+                self._restore_base_force(finger_name)
+                return
+            self._impact_phase[finger_name] = "reset"
+            self._impact_until[finger_name] = now + self.xhand_impact_reset_s
+        self._impact_publishers[finger_name].publish(Float64(data=delta))
+        self.get_logger().info(
+            f"{finger_name} impact: delta={delta:.3f}, rate={rate:.3f}, "
+            f"mode={self.xhand_impact_mode}"
+        )
+
+    def _restore_base_force(self, finger_name):
+        value = self._base_force_commands[finger_name]
+        success = (self._apply_force(finger_name, value) if value > 0.0
+                   else self._apply_stop(finger_name, force=True))
+        if success:
+            self._impact_phase[finger_name] = None
+        return success
+
+    def _tick_impacts(self):
+        now = time.monotonic()
+        for name in FINGERS:
+            phase = self._impact_phase[name]
+            if phase is None:
+                continue
+            if not self._client or not self._client.IsConnected():
+                # Never deliver a delayed peak after reconnection.
+                self._impact_phase[name] = "restore"
+                continue
+            last = self._last_force_update[name]
+            if last and now - last > self._force_timeout_s:
+                self._base_force_commands[name] = 0.0
+                if self.tactile_sensor == "xhand":
+                    self._xhand_smoothed[name] = 0.0
+                self._impact_phase[name] = "restore"
+                phase = "restore"
+            if phase == "restore":
+                self._restore_base_force(name)
+            elif now >= self._impact_until[name]:
+                if phase == "reset":
+                    if self._apply_force(name, self.xhand_impact_peak):
+                        self._impact_phase[name] = "peak"
+                        self._impact_until[name] = now + self.xhand_impact_duration_s
+                    else:
+                        self._impact_phase[name] = "restore"
+                        self._restore_base_force(name)
+                elif phase == "vibration":
+                    self._impact_phase[name] = None
+                    if not self._update_impact_texture(name):
+                        self._impact_phase[name] = "restore"
+                else:
+                    self._impact_phase[name] = "restore"
+                    self._restore_base_force(name)
+
+    def _impact_texture(self, finger_name):
+        return WeArtTexture(
+            active=self._impact_phase[finger_name] == "vibration",
+            texture_type=WeArtCommon.TextureType.DoubleClick,
+            velocity=0.5, volume=1.0,
+        )
+
+    def _update_impact_texture(self, finger_name):
+        if not self._client or not self._client.IsConnected():
+            return False
+        try:
+            effect = self._effects[finger_name]
+            effect.Set(effect.getTemperature(), effect.getForce(), self._impact_texture(finger_name))
+            self._haptics[finger_name].UpdateEffects()
+            return True
+        except Exception as exc:
+            self.get_logger().error(f"Failed to update WEART impact texture: {exc}")
+            return False
+
     def _send_force(self, finger_name, force_value):
+        self._base_force_commands[finger_name] = force_value
+        if self._force_pulse_active(finger_name):
+            return
+        return self._apply_force(finger_name, force_value)
+
+    def _apply_force(self, finger_name, force_value):
         haptic = self._haptics.get(finger_name)
         effect = self._effects.get(finger_name)
         if not self._client or not self._client.IsConnected() or not effect or not haptic:
@@ -532,18 +688,13 @@ class CombinedController(Node):
                 finger_name, force_value, "force", "disconnected", now, now,
                 "SDK send skipped: client or haptic effect unavailable",
             )
-            return
+            return False
         with self._weart_lock:
             try:
                 temperature = WeArtTemperature()
                 temperature.active = False
                 force = WeArtForce(active=True, force=force_value)
-                texture = WeArtTexture(
-                    active=False,
-                    texture_type=getattr(WeArtCommon.TextureType, "AluminiumFineMeshSlow"),
-                    velocity=0.0,
-                    volume=0.0,
-                )
+                texture = self._impact_texture(finger_name)
                 effect.Set(temperature, force, texture)
                 if not self._effect_active[finger_name]:
                     haptic.AddEffect(effect)
@@ -552,26 +703,44 @@ class CombinedController(Node):
                 haptic.SendMessage(
                     WeArtMessages.SetForceMessage([force_value, 0.0, 0.0])
                 )
+                self._last_force_commands[finger_name] = force_value
+                self._force_command_publishers[finger_name].publish(Float64(data=force_value))
+                return True
             except Exception as exc:
                 self.get_logger().error(f"Failed to send WEART force: {exc}")
+                return False
 
     def _stop_effect(self, finger_name, force=False):
+        self._base_force_commands[finger_name] = 0.0
+        if self._force_pulse_active(finger_name) and not force:
+            return
+        return self._apply_stop(finger_name, force)
+
+    def _apply_stop(self, finger_name, force=False):
         haptic = self._haptics.get(finger_name)
         effect = self._effects.get(finger_name)
         if (not self._effect_active[finger_name] and not force) or not haptic or not effect:
-            return
+            return not self._effect_active[finger_name] and not force
         with self._weart_lock:
             try:
                 haptic.RemoveEffect(effect)
                 haptic.SendMessage(WeArtMessages.StopForceMessage())
                 self._effect_active[finger_name] = False
+                self._last_force_commands[finger_name] = 0.0
+                self._force_command_publishers[finger_name].publish(Float64(data=0.0))
+                return True
             except Exception as exc:
                 self.get_logger().warning(f"Failed to stop WEART effect: {exc}")
+                return False
 
     def _watchdog(self):
         for finger_name, last_update in self._last_force_update.items():
             if last_update and time.monotonic() - last_update > self._force_timeout_s:
-                self._stop_effect(finger_name)
+                self._impact_phase[finger_name] = "restore"
+                self._base_force_commands[finger_name] = 0.0
+                if self.tactile_sensor == "xhand":
+                    self._xhand_smoothed[finger_name] = 0.0
+                self._restore_base_force(finger_name)
 
     def _on_middleware_status(self, status):
         self.get_logger().info(
@@ -590,8 +759,10 @@ class CombinedController(Node):
 
     def shutdown(self):
         self._force_watchdog.cancel()
+        self._impact_timer.cancel()
         for finger_name in FINGERS:
-            self._stop_effect(finger_name)
+            self._impact_phase[finger_name] = None
+            self._stop_effect(finger_name, force=True)
         if not self._client:
             return
         with self._weart_lock:

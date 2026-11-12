@@ -8,6 +8,8 @@ import rclpy
 from std_msgs.msg import Float64MultiArray
 
 from weart_combined_controller.combined_controller import CombinedController
+from weart_interfaces.msg import WeartFingerState
+from rclpy.node import Node
 
 
 class FakeWeartClient:
@@ -51,7 +53,16 @@ class ImpactForcePulseTest(unittest.TestCase):
             side_effect=lambda: self.now,
         )
         self.clock.start()
-        self.node = CombinedController()
+        # Tracking publication is unrelated to these force-path checks. Keep
+        # real ROS standard-message publishers and the real WEART SDK, without
+        # requiring a matching compiled tracking-message typesupport library.
+        create_publisher = Node.create_publisher
+        def publisher(node, message_type, *args, **kwargs):
+            if message_type is WeartFingerState:
+                return MagicMock()
+            return create_publisher(node, message_type, *args, **kwargs)
+        with patch.object(Node, "create_publisher", publisher):
+            self.node = CombinedController()
         self.node.force_log_period_s = 0.0
         self.client = FakeWeartClient()
         self.node._client = self.client
@@ -66,6 +77,7 @@ class ImpactForcePulseTest(unittest.TestCase):
         self.client.fail_force = None
         self.client.connected = True
         self.node.shutdown()
+        self.node._haptic_telemetry.close()
         self.node.destroy_node()
         self.clock.stop()
 
@@ -90,7 +102,8 @@ class ImpactForcePulseTest(unittest.TestCase):
         self.tick(1.100)
         self.assertEqual(self.commands[-1], 1.0)
         self.tick(1.102)
-        self.assertEqual(self.commands, [0.8, 0.0, 1.0, 0.6])
+        restored = 0.6 * self.node.xhand_weart_max_force
+        self.assertEqual(self.commands, [0.8, 0.0, 1.0, restored])
         self.assertFalse(self.node._force_pulse_active("thumb"))
         self.assertFalse(any(message.getID() == "texture" for message in self.client.messages))
         wire_values = [
@@ -98,7 +111,7 @@ class ImpactForcePulseTest(unittest.TestCase):
             if message.getID() == "force" and message._actuationPoint == self.node._haptics["thumb"].actuationPointFlag
         ]
         distinct = [value for index, value in enumerate(wire_values) if index == 0 or value != wire_values[index - 1]]
-        self.assertEqual(distinct, [0.8, 0.0, 1.0, 0.6])
+        self.assertEqual(distinct, [0.8, 0.0, 1.0, restored])
 
     def test_pulse_bypasses_base_maximum_and_smoothing(self):
         self.node.xhand_weart_max_force = 0.68
@@ -200,6 +213,43 @@ class ImpactForcePulseTest(unittest.TestCase):
         self.assertEqual(self.commands, [0.8, 0.7])
         self.assertFalse(self.node._haptics["thumb"].weArtTexture.active)
         self.assertEqual(self.node._haptics["thumb"].weArtForce.value, 0.7)
+
+    def test_force_topic_triggers_pulse_even_above_normalization_full_scale(self):
+        self.node._on_xhand_tactile(Float64MultiArray(data=[1.0, 0.0, 0.0]))
+        self.node._on_xhand_forces(Float64MultiArray(data=[0., 0., 30.] + [0.] * 6))
+        self.now = 1.05
+        self.node._on_xhand_forces(Float64MultiArray(data=[0., 0., 34.] + [0.] * 6))
+        self.assertEqual(self.commands, [0.68, 0.0])
+        self.assertEqual(self.node._impact_phase["thumb"], "reset")
+        self.assertIsNone(self.node._impact_phase["index"])
+        self.tick(1.071)
+        self.assertEqual(self.commands[-1], 1.0)
+        self.tick(1.152)
+        self.assertEqual(self.commands[-1], 0.68)
+
+    def test_force_topic_detects_direction_change(self):
+        self.node._on_xhand_tactile(Float64MultiArray(data=[0.5, 0.0, 0.0]))
+        self.node._on_xhand_forces(Float64MultiArray(data=[0., 0., 3.] + [0.] * 6))
+        self.now = 1.05
+        self.node._on_xhand_forces(Float64MultiArray(data=[1.8, 0., 2.4] + [0.] * 6))
+        self.assertEqual(self.commands[-1], 0.0)
+        self.assertTrue(self.node._force_pulse_active("thumb"))
+
+    def test_force_topic_cannot_trigger_when_normalized_input_is_stale(self):
+        self.node._on_xhand_tactile(Float64MultiArray(data=[0.5, 0.0, 0.0]))
+        self.now = 2.0
+        self.node._on_xhand_forces(Float64MultiArray(data=[0., 0., 3.] + [0.] * 6))
+        self.now = 2.05
+        self.node._on_xhand_forces(Float64MultiArray(data=[0., 0., 7.] + [0.] * 6))
+        self.assertFalse(self.node._force_pulse_active("thumb"))
+
+    def test_force_topic_can_be_disabled(self):
+        self.node.xhand_impact_enabled = False
+        self.node._on_xhand_tactile(Float64MultiArray(data=[0.5, 0.0, 0.0]))
+        self.node._on_xhand_forces(Float64MultiArray(data=[0., 0., 3.] + [0.] * 6))
+        self.now = 1.05
+        self.node._on_xhand_forces(Float64MultiArray(data=[0., 0., 7.] + [0.] * 6))
+        self.assertFalse(self.node._force_pulse_active("thumb"))
 
 
 if __name__ == "__main__":
